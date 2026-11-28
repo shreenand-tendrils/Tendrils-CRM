@@ -738,6 +738,9 @@ model ProductReview {
   ownerTeamId String? // team the review is routed to: its people can see it and pick the responsible reviewer
   submitterTeamId String? // the requester's team when they submitted
   responsibleId String? // the one reviewer currently responsible (also holds a ProductReviewer slot)
+  key String? @unique // permanent human number, e.g. SOF-R-0001 (per client prefix, like ticket keys)
+  organizationId String? // the client this review is for
+  ownerTeamIds String[] @default([]) // every team the review is sent to (ownerTeamId stays the first one)
   ticketId String? // optional client ticket: the only way a review is shared with a client (through that ticket's own permissions)
   sharedWithClientAt DateTime?
   requester User @relation("ReviewRequester", fields:[requesterId], references:[id], onDelete:Cascade)
@@ -750,6 +753,12 @@ model ProductReview {
   @@index([status, dueDate])
   @@index([ownerTeamId, status])
   @@index([responsibleId])
+  @@index([organizationId])
+}
+// Per-prefix counter for review numbers (same idea as TicketCounter).
+model ReviewCounter {
+  prefix String @id
+  lastNumber Int @default(0)
 }
 model ProductReviewItem {
   id String @id @default(cuid())

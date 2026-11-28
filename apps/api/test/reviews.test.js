@@ -3,6 +3,7 @@ import assert from 'node:assert/strict';
 import {
   computeStatus, normalizeLinks, parseDue, jsonList, canSeeReview, canAssignReview, canClearTeam, pendingAction, canShareWithClient,
   clientShareBody, cleanProduct, parseProducts, distinctProducts, canEditComment, commentDepth, replyTarget, MAX_THREAD_DEPTH,
+  ownerTeamIdsOf, reviewPrefix, formatReviewKey, cleanTeamIds, assignmentAudience,
 } from '../src/services/reviewRules.js';
 import { PERMISSIONS, ROLE_PERMISSIONS } from '../src/rbac/permissions.js';
 
@@ -136,4 +137,36 @@ test('threads: depth is counted up the parents and very deep replies attach one 
   const deep = 'c' + (MAX_THREAD_DEPTH - 1);
   assert.equal(replyTarget(m.get(deep), m), m.get(deep).parentId);
   assert.ok(commentDepth('x', new Map([['x', { id: 'x', parentId: 'x' }]])) <= 1, 'a self-referencing row still terminates');
+});
+
+test('review number: client prefix like tickets, zero padded', () => {
+  assert.equal(reviewPrefix('sofabed'), 'SOF');
+  assert.equal(reviewPrefix('jennihome'), 'JEN');
+  assert.equal(reviewPrefix(''), 'GEN');
+  assert.equal(formatReviewKey('SOF', 1), 'SOF-R-0001');
+  assert.equal(formatReviewKey('SOF', 12345), 'SOF-R-12345');
+});
+test('teams: several owning teams, plus the older single owner team, without duplicates', () => {
+  assert.deepEqual(ownerTeamIdsOf({ ownerTeamIds: ['a', 'b'], ownerTeamId: 'a' }), ['a', 'b']);
+  assert.deepEqual(ownerTeamIdsOf({ ownerTeamId: 'x' }), ['x']);
+  assert.deepEqual(ownerTeamIdsOf({}), []);
+  assert.deepEqual(cleanTeamIds('["a","b","a"," "]'), ['a', 'b']);
+  assert.deepEqual(cleanTeamIds(['a', '', 'b']), ['a', 'b']);
+});
+test('teams: anyone in any chosen team can see and assign the review', () => {
+  const r = { requesterId: 'u1', ownerTeamIds: ['seo', 'it'], ownerTeamId: 'seo', reviewers: [] };
+  assert.equal(canSeeReview(r, 'u9', false, ['it']), true);
+  assert.equal(canSeeReview(r, 'u9', false, ['ads']), false);
+  assert.equal(canAssignReview(r, { userId: 'u9', myTeamIds: ['it'] }), true);
+  assert.equal(canAssignReview(r, { userId: 'u9', myTeamIds: ['ads'] }), false);
+});
+test('email audience: assigned person alone; no one assigned means every member of the chosen teams', () => {
+  assert.deepEqual(assignmentAudience({ responsibleId: 'p1', teamStaff: ['p1', 'p2'], requesterId: 'u1' }), { kind: 'assigned', userIds: ['p1'] });
+  assert.deepEqual(assignmentAudience({ responsibleId: null, teamStaff: ['p1', 'p2', 'p2', 'u1'], requesterId: 'u1' }), { kind: 'routed', userIds: ['p1', 'p2'] });
+  assert.deepEqual(assignmentAudience({ responsibleId: 'u1', requesterId: 'u1' }), { kind: 'assigned', userIds: [] });
+});
+test('next step names every team while nobody is assigned', () => {
+  const a = pendingAction({ status: 'IN_REVIEW', reviewers: [], ownerTeamName: 'SEO / IT' });
+  assert.equal(a.code, 'ASSIGN');
+  assert.match(a.text, /SEO \/ IT/);
 });

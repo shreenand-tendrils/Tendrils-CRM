@@ -3,7 +3,7 @@ import { useLocation, useNavigate } from "react-router-dom";
 import {
   Plus, Link2, FileText, FileSpreadsheet, Image as ImageIcon, ExternalLink, Download, Eye, Check, MessageSquareWarning, Send, Bell,
   Undo2, RotateCcw, Upload, X, Search, Clock, Users, ChevronDown, ChevronRight, Paperclip, CheckCircle2, CircleDashed, History,
-  UserCheck, Share2, Package, Ticket as TicketIcon, MessageSquare, Pencil, SmilePlus,
+  UserCheck, Share2, Package, Ticket as TicketIcon, MessageSquare, Pencil, SmilePlus, Building2, Mail, Info,
 } from "lucide-react";
 import { api } from "../api";
 import { can } from "../lib/rbac";
@@ -37,8 +37,10 @@ const toggleReaction = (list = [], emoji, uid) => {
   const ids = g.userIds.includes(uid) ? g.userIds.filter((i) => i !== uid) : [...g.userIds, uid];
   return ids.length ? list.map((x) => (x.emoji === emoji ? { ...x, userIds: ids } : x)) : list.filter((x) => x.emoji !== emoji);
 };
+const sameList = (a, b) => a.length === b.length && a.every((x) => b.includes(x));
 const live = (r) => ["IN_REVIEW", "CHANGES_REQUESTED"].includes(r.status);
-const ownerOf = (r) => r.ownerTeam?.name || (r.teams?.length === 1 ? r.teams[0].name : "");
+const ownerOf = (r) => (r.ownerTeams?.length ? r.ownerTeams.map((t) => t.name).join(", ") : r.ownerTeam?.name || (r.teams?.length === 1 ? r.teams[0].name : ""));
+const joinNames = (list, max = 3) => (list.length > max ? `${list.slice(0, max).join(", ")} +${list.length - max} more` : list.join(", "));
 // Mirrors the server default text of the client message (the API accepts whatever the sender edits it to).
 const clientDraft = (r, current) => {
   const links = current.filter((i) => i.kind === "LINK");
@@ -130,28 +132,53 @@ const toForm = (fields, links, files, fileProducts = []) => {
 };
 
 /* ---------- new review ---------- */
+function Step({ n, title, hint, children }) {
+  return (
+    <section className="rv-step">
+      <header><span className="rv-step-n">{n}</span><div><h3>{title}</h3>{hint && <small>{hint}</small>}</div></header>
+      <div className="rv-step-body">{children}</div>
+    </section>
+  );
+}
+
 function NewReviewWindow({ me, onClose, onCreated, notify }) {
-  const [people, setPeople] = useState({ users: [], teams: [] });
+  const [people, setPeople] = useState({ users: [], teams: [], clients: [] });
+  const [loaded, setLoaded] = useState(false);
+  const [clientId, setClientId] = useState("");
   const [title, setTitle] = useState("");
   const [description, setDescription] = useState("");
   const [dueDate, setDueDate] = useState("");
   const [links, setLinks] = useState([]);
   const [files, setFiles] = useState([]);
-  const [teamIds, setTeamIds] = useState([]);
-  const [userIds, setUserIds] = useState([]);
   const [fileProducts, setFileProducts] = useState([]);
-  const [ownerTeamId, setOwnerTeamId] = useState("");
+  const [ownerTeamIds, setOwnerTeamIds] = useState([]);
   const [responsibleId, setResponsibleId] = useState("");
+  const [teamIds, setTeamIds] = useState([]); // extra reviewers by team: every member must decide
+  const [userIds, setUserIds] = useState([]); // extra individual reviewers
   const [submitterTeamId, setSubmitterTeamId] = useState("");
   const [ticketId, setTicketId] = useState("");
-  const [tickets, setTickets] = useState(null); // loaded only when "client approval" is opened
-  const [showClient, setShowClient] = useState(false);
+  const [allTickets, setAllTickets] = useState(null);
+  const [more, setMore] = useState(false);
   const [q, setQ] = useState("");
   const [busy, setBusy] = useState(false);
-  useEffect(() => { if (showClient && tickets === null) api.get("/tickets").then((r) => setTickets((r.data || []).filter((t) => t.organization?.type === "CLIENT" && t.visibility === "CLIENT" && t.status !== "CLOSED"))).catch(() => { setTickets([]); notify?.("Could not load client tickets", "error"); }); }, [showClient, tickets, notify]);
-  useEffect(() => { api.get("/reviews/people").then((r) => setPeople(r.data)).catch(() => notify?.("Could not load teams and people", "error")); }, [notify]);
+
+  useEffect(() => { api.get("/reviews/people").then((r) => setPeople(r.data)).catch(() => notify?.("Could not load clients, teams and people", "error")).finally(() => setLoaded(true)); }, [notify]);
+  useEffect(() => { if (more && allTickets === null) api.get("/tickets").then((r) => setAllTickets((r.data || []).filter((t) => t.organization?.type === "CLIENT" && t.visibility === "CLIENT" && t.status !== "CLOSED"))).catch(() => { setAllTickets([]); notify?.("Could not load client tickets", "error"); }); }, [more, allTickets, notify]);
 
   const myId = me?.user?.id;
+  const client = people.clients.find((c) => c.id === clientId) || null;
+  const toggle = (set, id) => set((c) => (c.includes(id) ? c.filter((x) => x !== id) : [...c, id]));
+  const today = new Date().toISOString().slice(0, 10);
+  const myTeams = people.teams.filter((t) => (people.myTeamIds || []).includes(t.id));
+  useEffect(() => { if (myTeams.length === 1) setSubmitterTeamId(myTeams[0].id); }, [people]); // eslint-disable-line react-hooks/exhaustive-deps
+
+  const chosenTeams = people.teams.filter((t) => ownerTeamIds.includes(t.id));
+  const teamMemberIds = useMemo(() => [...new Set(chosenTeams.flatMap((t) => t.userIds))].filter((id) => id !== myId), [chosenTeams, myId]);
+  const candidates = people.users.filter((u) => teamMemberIds.includes(u.id));
+  useEffect(() => { if (responsibleId && !teamMemberIds.includes(responsibleId)) setResponsibleId(""); }, [teamMemberIds, responsibleId]);
+  const responsible = candidates.find((u) => u.id === responsibleId) || null;
+  const teamStaff = candidates.map(nameOf);
+
   const reviewerSet = useMemo(() => {
     const s = new Set(userIds);
     people.teams.filter((t) => teamIds.includes(t.id)).forEach((t) => t.userIds.forEach((id) => s.add(id)));
@@ -159,92 +186,115 @@ function NewReviewWindow({ me, onClose, onCreated, notify }) {
     return s;
   }, [people, teamIds, userIds, myId]);
   const shownUsers = people.users.filter((u) => u.id !== myId && (!q || nameOf(u).toLowerCase().includes(q.toLowerCase())));
-  const toggle = (set, id) => set((c) => (c.includes(id) ? c.filter((x) => x !== id) : [...c, id]));
-  const today = new Date().toISOString().slice(0, 10);
-  const myTeams = people.teams.filter((t) => (people.myTeamIds || []).includes(t.id));
-  useEffect(() => { if (myTeams.length === 1) setSubmitterTeamId(myTeams[0].id); }, [people]); // eslint-disable-line react-hooks/exhaustive-deps
-  const ownerTeam = people.teams.find((t) => t.id === ownerTeamId) || null;
-  const candidates = ownerTeam ? people.users.filter((u) => ownerTeam.userIds.includes(u.id) && u.id !== myId) : [];
-  const responsible = candidates.find((u) => u.id === responsibleId) || null;
-  const ready = title.trim() && (links.length || files.length) && (reviewerSet.size > 0 || ownerTeamId);
+  const clientTickets = (allTickets || []).filter((t) => t.organization?.id === clientId);
+  useEffect(() => { if (ticketId && !clientTickets.some((t) => t.id === ticketId)) setTicketId(""); }, [clientId]); // eslint-disable-line react-hooks/exhaustive-deps
+
+  const ready = clientId && title.trim() && (links.length || files.length) && (reviewerSet.size > 0 || ownerTeamIds.length);
+  const missing = !clientId ? "Choose the client" : !title.trim() ? "Add a title" : !(links.length || files.length) ? "Add a link or a file" : !(reviewerSet.size > 0 || ownerTeamIds.length) ? "Choose a team" : "";
+
+  // Exactly who gets an email: mirrors what the server does.
+  const mail = [];
+  if (responsible) mail.push({ icon: UserCheck, text: <><b>{nameOf(responsible)}</b> gets an email: assigned as the responsible reviewer.</> });
+  else if (ownerTeamIds.length) mail.push({ icon: Users, text: <><b>All {teamMemberIds.length} member{teamMemberIds.length === 1 ? "" : "s"}</b> of {chosenTeams.map((t) => t.name).join(", ")} get an email, because nobody is assigned. {teamStaff.length > 0 && <small>({joinNames(teamStaff)})</small>}</> });
+  if (reviewerSet.size) mail.push({ icon: Mail, text: <><b>{reviewerSet.size} extra reviewer{reviewerSet.size > 1 ? "s" : ""}</b> get a review request email.</> });
 
   const submit = async (e) => {
     e.preventDefault();
     if (!ready || busy) return;
     setBusy(true);
     try {
-      const { data } = await api.post("/reviews", toForm({ title: title.trim(), description: description.trim(), dueDate, teamIds, reviewerIds: userIds, ownerTeamId, responsibleId, submitterTeamId, ticketId }, links, files, fileProducts));
-      notify?.("Review sent. Reviewers were notified by email.");
+      const { data } = await api.post("/reviews", toForm({ title: title.trim(), description: description.trim(), dueDate, organizationId: clientId, teamIds, reviewerIds: userIds, ownerTeamIds, responsibleId, submitterTeamId, ticketId }, links, files, fileProducts));
+      notify?.(`Review ${data.key || ""} created. Emails sent.`.replace("  ", " "));
       onCreated(data);
     } catch (x) { notify?.(files[0] && !x.response?.data?.error ? uploadErrorText(x, files[0]) : err(x, "Could not send the review"), "error"); } finally { setBusy(false); }
   };
 
   return (
-    <Window label="New review" onClose={onClose} head={<div><h2 className="rv-win-title">Ask for a review</h2><small>Share links or files. Reviewers approve or ask for changes.</small></div>}>
+    <Window label="New review" onClose={onClose} head={<div><h2 className="rv-win-title">New review</h2><small>{client ? <>It will get a number like <b>{(client.slug || "").replace(/[^a-z0-9]/gi, "").slice(0, 3).toUpperCase() || "GEN"}-R-0001</b></> : "Pick the client first. The review gets its own number, like a ticket."}</small></div>}>
       <form className="rv-new" onSubmit={submit}>
-        <div className="rv-row2">
-          <label className="rv-field"><span>What should they review?</span>
-            <input value={title} onChange={(e) => setTitle(e.target.value)} placeholder="e.g. Q4 catalog pricing sheet" maxLength={160} autoFocus required /></label>
-          <label className="rv-field"><span>Due date <i>(optional)</i></span>
-            <input type="date" min={today} value={dueDate} onChange={(e) => setDueDate(e.target.value)} /></label>
-        </div>
-        <label className="rv-field"><span>Note for reviewers <i>(optional)</i></span>
-          <textarea rows={3} value={description} onChange={(e) => setDescription(e.target.value)} placeholder="What to focus on, what is already decided, anything they should know…" maxLength={4000} /></label>
-        <div className="rv-field"><span>Links and files</span><Collector links={links} setLinks={setLinks} files={files} setFiles={setFiles} fileProducts={fileProducts} setFileProducts={setFileProducts} notify={notify} />
-          <small className="muted">Tip: name the product on each link or file so reviewers see which product each one belongs to.</small></div>
-        <div className="rv-field"><span>Send to a team <i>(optional)</i></span>
-          <div className="rv-row2 even">
-            <select value={ownerTeamId} onChange={(e) => { setOwnerTeamId(e.target.value); setResponsibleId(""); }} aria-label="Team that owns this review">
-              <option value="">No team: pick people below</option>
-              {people.teams.map((t) => <option key={t.id} value={t.id}>{t.name}</option>)}
-            </select>
-            <select value={responsibleId} onChange={(e) => setResponsibleId(e.target.value)} disabled={!ownerTeam} aria-label="Responsible reviewer">
-              <option value="">{ownerTeam ? "Team picks the reviewer" : "Choose a team first"}</option>
-              {candidates.map((u) => <option key={u.id} value={u.id}>{nameOf(u)}</option>)}
-            </select>
+        <Step n={1} title="Client" hint="Whose work is this? Decides the review number.">
+          <select className="rv-select-lg" value={clientId} onChange={(e) => setClientId(e.target.value)} aria-label="Client" required disabled={!loaded}>
+            <option value="">{loaded ? "Choose a client…" : "Loading clients…"}</option>
+            {people.clients.map((c) => <option key={c.id} value={c.id}>{c.name}</option>)}
+          </select>
+          {loaded && !people.clients.length && <small className="muted">No active clients yet. Add a client first.</small>}
+        </Step>
+
+        <Step n={2} title="What should they review?">
+          <div className="rv-row2">
+            <label className="rv-field"><span>Title</span>
+              <input value={title} onChange={(e) => setTitle(e.target.value)} placeholder="e.g. Q4 catalog pricing sheet" maxLength={160} required /></label>
+            <label className="rv-field"><span>Due date <i>(optional)</i></span>
+              <input type="date" min={today} value={dueDate} onChange={(e) => setDueDate(e.target.value)} /></label>
           </div>
-          <small className="muted">{ownerTeam ? `The ${ownerTeam.name} team can see this and choose who reviews it. Its members do not all have to review.` : "The whole team can see the review and pick one responsible reviewer, without every member becoming a reviewer."}</small>
-          {myTeams.length > 1 && (
-            <label className="rv-inline"><span>Submitting for your team</span>
-              <select value={submitterTeamId} onChange={(e) => setSubmitterTeamId(e.target.value)} aria-label="Your team"><option value="">Choose…</option>{myTeams.map((t) => <option key={t.id} value={t.id}>{t.name}</option>)}</select></label>
-          )}
-        </div>
-        <div className="rv-field"><span>Client approval <i>(optional)</i></span>
-          {!showClient
-            ? <button type="button" className="btn-soft sm rv-linkbtn" onClick={() => setShowClient(true)}><TicketIcon size={14} /> Link a client ticket</button>
-            : (<><select value={ticketId} onChange={(e) => setTicketId(e.target.value)} aria-label="Client ticket"><option value="">{tickets === null ? "Loading tickets…" : "No client ticket"}</option>{(tickets || []).map((t) => <option key={t.id} value={t.id}>{t.key} · {t.title} · {t.organization?.name}</option>)}</select>
-              <small className="muted">Once every reviewer approves, you can share it with the client on that ticket. The client is never added to this review.</small></>)}
-        </div>
-        <div className="rv-field"><span>Additional reviewers <i>Everyone you pick here must decide</i></span>
+          <label className="rv-field"><span>Note <i>(optional)</i></span>
+            <textarea rows={2} value={description} onChange={(e) => setDescription(e.target.value)} placeholder="What to focus on, what is already decided…" maxLength={4000} /></label>
+          <div className="rv-field"><span>Links and files</span><Collector links={links} setLinks={setLinks} files={files} setFiles={setFiles} fileProducts={fileProducts} setFileProducts={setFileProducts} notify={notify} />
+            <small className="muted">Name the product on each link or file so reviewers see what belongs to what.</small></div>
+        </Step>
+
+        <Step n={3} title="Who handles it?" hint="Pick one or more teams. Optionally name the person who is responsible.">
           <div className="rv-chips">
             {people.teams.map((t) => (
-              <button type="button" key={t.id} className={"rv-chip" + (teamIds.includes(t.id) ? " on" : "")} onClick={() => toggle(setTeamIds, t.id)}><Users size={14} /> {t.name} <small>{t.userIds.filter((id) => id !== myId).length}</small></button>
+              <button type="button" key={t.id} aria-pressed={ownerTeamIds.includes(t.id)} className={"rv-chip" + (ownerTeamIds.includes(t.id) ? " on" : "")} onClick={() => toggle(setOwnerTeamIds, t.id)}>
+                {ownerTeamIds.includes(t.id) ? <Check size={14} /> : <Users size={14} />} {t.name} <small>{t.userIds.filter((id) => id !== myId).length}</small>
+              </button>
             ))}
-            {!people.teams.length && <small className="muted">No teams yet. Pick people below.</small>}
+            {loaded && !people.teams.length && <small className="muted">No teams yet.</small>}
           </div>
-          <div className="rv-people">
-            <div className="rv-search"><Search size={15} /><input value={q} onChange={(e) => setQ(e.target.value)} placeholder="Search people" aria-label="Search people" /></div>
-            <div className="rv-people-list">
-              {shownUsers.map((u) => {
-                const viaTeam = people.teams.some((t) => teamIds.includes(t.id) && t.userIds.includes(u.id));
-                const on = userIds.includes(u.id) || viaTeam;
-                return (
-                  <label key={u.id} className={"rv-person" + (on ? " on" : "")}>
-                    <input type="checkbox" checked={on} disabled={viaTeam} onChange={() => toggle(setUserIds, u.id)} />
-                    <Avatar name={nameOf(u)} /><span className="rv-pname">{nameOf(u)}</span>{viaTeam && <small>via team</small>}
-                  </label>
-                );
-              })}
-              {!shownUsers.length && <small className="muted">No one matches.</small>}
+          <label className="rv-field"><span>Responsible person <i>(optional)</i></span>
+            <select value={responsibleId} onChange={(e) => setResponsibleId(e.target.value)} disabled={!ownerTeamIds.length} aria-label="Responsible reviewer">
+              <option value="">{ownerTeamIds.length ? "Nobody yet: the whole team is told" : "Choose a team first"}</option>
+              {candidates.map((u) => <option key={u.id} value={u.id}>{nameOf(u)}</option>)}
+            </select></label>
+          {myTeams.length > 1 && (
+            <label className="rv-field"><span>Submitting for your team</span>
+              <select value={submitterTeamId} onChange={(e) => setSubmitterTeamId(e.target.value)} aria-label="Your team"><option value="">Choose…</option>{myTeams.map((t) => <option key={t.id} value={t.id}>{t.name}</option>)}</select></label>
+          )}
+          <div className={"rv-mail" + (mail.length ? "" : " empty")} role="status">
+            <Mail size={16} />
+            <div>{mail.length ? mail.map((m, i) => <p key={i}><m.icon size={13} /> <span>{m.text}</span></p>) : <p className="muted">Choose a team to see who gets the email.</p>}</div>
+          </div>
+        </Step>
+
+        <button type="button" className="rv-more-toggle" aria-expanded={more} onClick={() => setMore((v) => !v)}>{more ? <ChevronDown size={15} /> : <ChevronRight size={15} />} More options <small>extra reviewers, client ticket</small></button>
+        {more && (
+          <div className="rv-more">
+            <div className="rv-field"><span>Link a client ticket <i>(optional)</i></span>
+              <select value={ticketId} onChange={(e) => setTicketId(e.target.value)} aria-label="Client ticket" disabled={!clientId || allTickets === null}>
+                <option value="">{!clientId ? "Choose the client first" : allTickets === null ? "Loading tickets…" : clientTickets.length ? "No client ticket" : "This client has no open tickets"}</option>
+                {clientTickets.map((t) => <option key={t.id} value={t.id}>{t.key} · {t.title}</option>)}
+              </select>
+              <small className="muted">After every reviewer approves you can share it on that ticket. The client is never added to the review.</small></div>
+            <div className="rv-field"><span>Extra reviewers <i>everyone picked must decide</i></span>
+              <div className="rv-chips">
+                {people.teams.map((t) => (
+                  <button type="button" key={t.id} aria-pressed={teamIds.includes(t.id)} className={"rv-chip" + (teamIds.includes(t.id) ? " on" : "")} onClick={() => toggle(setTeamIds, t.id)}><Users size={14} /> {t.name} <small>{t.userIds.filter((id) => id !== myId).length}</small></button>
+                ))}
+              </div>
+              <div className="rv-people">
+                <div className="rv-search"><Search size={15} /><input value={q} onChange={(e) => setQ(e.target.value)} placeholder="Search people" aria-label="Search people" /></div>
+                <div className="rv-people-list">
+                  {shownUsers.map((u) => {
+                    const viaTeam = people.teams.some((t) => teamIds.includes(t.id) && t.userIds.includes(u.id));
+                    const on = userIds.includes(u.id) || viaTeam;
+                    return (
+                      <label key={u.id} className={"rv-person" + (on ? " on" : "")}>
+                        <input type="checkbox" checked={on} disabled={viaTeam} onChange={() => toggle(setUserIds, u.id)} />
+                        <Avatar name={nameOf(u)} /><span className="rv-pname">{nameOf(u)}</span>{viaTeam && <small>via team</small>}
+                      </label>
+                    );
+                  })}
+                  {!shownUsers.length && <small className="muted pad">No one matches.</small>}
+                </div>
+              </div>
             </div>
           </div>
-        </div>
+        )}
+
         <footer className="rv-new-foot">
-          <small>{[
-            reviewerSet.size ? `${reviewerSet.size} reviewer${reviewerSet.size > 1 ? "s" : ""} will get an email and a notification.` : "",
-            ownerTeam ? (responsible ? `${nameOf(responsible)} is responsible for the ${ownerTeam.name} team.` : `The ${ownerTeam.name} team will be told to pick a reviewer.`) : "",
-          ].filter(Boolean).join(" ") || "Choose a team or at least one reviewer."}</small>
-          <div><button type="button" className="secondary" onClick={onClose}>Cancel</button><button className="primary" disabled={!ready || busy}><Send size={16} /> {busy ? "Sending…" : "Send for review"}</button></div>
+          <small>{missing ? <><Info size={13} /> {missing}</> : "Ready to send."}</small>
+          <div><button type="button" className="secondary" onClick={onClose}>Cancel</button><button className="primary" disabled={!ready || busy}><Send size={16} /> {busy ? "Sending…" : "Create review"}</button></div>
         </footer>
       </form>
     </Window>
@@ -370,7 +420,7 @@ function ReviewDetail({ id, me, notify, onChanged }) {
   const [view, setView] = useState("chat"); // conversation | history
   const [people, setPeople] = useState(null);
   const [assignOpen, setAssignOpen] = useState(false);
-  const [teamSel, setTeamSel] = useState("");
+  const [teamSel, setTeamSel] = useState([]);
   const [respSel, setRespSel] = useState("");
   const [tickets, setTickets] = useState(null);
   const [ticketOpen, setTicketOpen] = useState(false);
@@ -416,10 +466,10 @@ function ReviewDetail({ id, me, notify, onChanged }) {
   const sendComment = (e) => { e.preventDefault(); if (!comment.trim()) return; act(() => api.post(`/reviews/${r.id}/comments`, { body: comment.trim() })).then((ok) => ok && setComment("")); };
   const addItems = () => act(() => api.post(`/reviews/${r.id}/items`, toForm({ newVersion: String(asVersion), note: versionNote.trim() }, links, files, fileProducts)), asVersion ? "New version sent. Reviewers were notified." : "Added").then((ok) => { if (ok) { setAdding(false); setLinks([]); setFiles([]); setFileProducts([]); setVersionNote(""); } });
   const loadPeople = () => { if (!people) api.get("/reviews/people").then((x) => setPeople(x.data)).catch(() => notify?.("Could not load teams and people", "error")); };
-  const openAssign = () => { loadPeople(); setTeamSel(r.ownerTeamId || ""); setRespSel(r.responsibleId || ""); setAssignOpen((v) => !v); };
-  const saveAssign = () => act(() => api.post(`/reviews/${r.id}/assign`, { ownerTeamId: teamSel || null, responsibleId: respSel || null }), "Assignment saved").then((ok) => ok && setAssignOpen(false));
+  const openAssign = () => { loadPeople(); setTeamSel(r.ownerTeamIds || []); setRespSel(r.responsibleId || ""); setAssignOpen((v) => !v); };
+  const saveAssign = () => act(() => api.post(`/reviews/${r.id}/assign`, { ownerTeamIds: teamSel, responsibleId: respSel || null }), "Assignment saved").then((ok) => ok && setAssignOpen(false));
   const takeIt = () => act(() => api.post(`/reviews/${r.id}/assign`, { responsibleId: me?.user?.id }), "You are now the responsible reviewer");
-  const openTicket = () => { setTicketOpen((v) => !v); setTicketSel(r.ticketId || ""); if (tickets === null) api.get("/tickets").then((x) => setTickets((x.data || []).filter((t) => t.organization?.type === "CLIENT" && t.visibility === "CLIENT" && t.status !== "CLOSED"))).catch(() => { setTickets([]); notify?.("Could not load client tickets", "error"); }); };
+  const openTicket = () => { setTicketOpen((v) => !v); setTicketSel(r.ticketId || ""); if (tickets === null) api.get("/tickets").then((x) => setTickets((x.data || []).filter((t) => t.organization?.type === "CLIENT" && t.visibility === "CLIENT" && t.status !== "CLOSED" && (!r.organizationId || t.organization?.id === r.organizationId)))).catch(() => { setTickets([]); notify?.("Could not load client tickets", "error"); }); };
   const saveTicket = () => act(() => api.post(`/reviews/${r.id}/ticket`, { ticketId: ticketSel || null }), ticketSel ? "Client ticket linked" : "Client ticket unlinked").then((ok) => ok && setTicketOpen(false));
   const openShare = () => { setShareText(clientDraft(r, current)); setShareOpen((v) => !v); };
   const sendShare = () => act(() => api.post(`/reviews/${r.id}/share-client`, { body: shareText.trim() }), "Shared with the client on the ticket").then((ok) => ok && setShareOpen(false));
@@ -428,6 +478,7 @@ function ReviewDetail({ id, me, notify, onChanged }) {
     <div className="rv-detail">
       <header className="rv-d-head">
         <div className="rv-d-title">
+          <div className="rv-keyline">{r.key && <span className="rv-key" title="Review number">{r.key}</span>}{r.client && <span className="rv-client"><Building2 size={13} /> {r.client.name}</span>}</div>
           <h2>{r.title}</h2>
           <div className="rv-meta">
             <span className={"rv-status " + st.cls}>{st.label}</span>
@@ -449,7 +500,7 @@ function ReviewDetail({ id, me, notify, onChanged }) {
 
       <section className="rv-own" aria-label="Who is involved">
         <div><small>Submitted by</small><b><Avatar name={nameOf(r.requester)} /> {r.isRequester ? "You" : nameOf(r.requester)}</b><span>{r.submitterTeam ? `${r.submitterTeam.name} team` : "No team recorded"}</span></div>
-        <div><small>Owning team</small><b><Users size={14} /> {ownerOf(r) || "Not routed to a team"}</b><span>{r.ownerTeam ? "Can see it and pick the reviewer" : r.teams?.length ? "Every member reviews" : "Individual reviewers"}</span></div>
+        <div><small>{r.ownerTeams?.length > 1 ? "Teams" : "Team"}</small><b><Users size={14} /> {ownerOf(r) || "Not routed to a team"}</b><span>{r.ownerTeam ? "Can see it and pick the reviewer" : r.teams?.length ? "Every member reviews" : "Individual reviewers"}</span></div>
         <div><small>Responsible reviewer</small><b>{r.responsible ? <><Avatar name={nameOf(r.responsible)} /> {r.responsibleId === me?.user?.id ? "You" : nameOf(r.responsible)}</> : "Not assigned yet"}</b><span>{r.responsible ? "Makes the call for the team" : r.ownerTeam ? "Waiting for the team" : ""}</span></div>
         <div className={"rv-next " + (r.pendingAction?.code || "").toLowerCase()}><small>Next step</small><b>{r.pendingAction?.text}</b><span>{r.pendingAction?.by === "team" ? "Team action" : r.pendingAction?.by === "requester" ? (r.isRequester ? "Your action" : "Requester's action") : r.pendingAction?.by === "reviewer" ? "Reviewer's action" : ""}</span></div>
         {r.canAssign && (
@@ -462,19 +513,20 @@ function ReviewDetail({ id, me, notify, onChanged }) {
       {assignOpen && (
         <section className="rv-sec rv-assign">
           <h3>Route and assign <small>Nothing is deleted. Each change is added to the history.</small></h3>
-          <div className="rv-row2 even">
-            <label className="rv-field"><span>Owning team</span>
-              <select value={teamSel} onChange={(e) => { setTeamSel(e.target.value); setRespSel(""); }} disabled={!people}>
-                <option value="">{people ? "No team" : "Loading…"}</option>
-                {(people?.teams || []).map((t) => <option key={t.id} value={t.id}>{t.name}</option>)}
-              </select></label>
-            <label className="rv-field"><span>Responsible reviewer</span>
-              <select value={respSel} onChange={(e) => setRespSel(e.target.value)} disabled={!people}>
-                <option value="">{teamSel ? "Team picks later" : "Nobody"}</option>
-                {(people?.users || []).filter((u) => u.id !== r.requesterId && (!teamSel || (people.teams.find((t) => t.id === teamSel)?.userIds || []).includes(u.id))).map((u) => <option key={u.id} value={u.id}>{nameOf(u)}</option>)}
-              </select></label>
+          <div className="rv-field"><span>Teams <i>pick one or more</i></span>
+            <div className="rv-chips">
+              {(people?.teams || []).map((t) => (
+                <button type="button" key={t.id} aria-pressed={teamSel.includes(t.id)} className={"rv-chip" + (teamSel.includes(t.id) ? " on" : "")} onClick={() => { setTeamSel((c) => (c.includes(t.id) ? c.filter((x) => x !== t.id) : [...c, t.id])); setRespSel(""); }}>{teamSel.includes(t.id) ? <Check size={14} /> : <Users size={14} />} {t.name}</button>
+              ))}
+              {!people && <small className="muted">Loading…</small>}
+            </div>
           </div>
-          <div className="rv-add-foot"><button className="secondary" onClick={() => setAssignOpen(false)}>Cancel</button><button className="primary" disabled={busy || !people || (teamSel === (r.ownerTeamId || "") && respSel === (r.responsibleId || ""))} onClick={saveAssign}>Save</button></div>
+          <label className="rv-field"><span>Responsible reviewer</span>
+            <select value={respSel} onChange={(e) => setRespSel(e.target.value)} disabled={!people}>
+              <option value="">{teamSel.length ? "Team picks later (every member is told)" : "Nobody"}</option>
+              {(people?.users || []).filter((u) => u.id !== r.requesterId && (!teamSel.length || teamSel.some((tid) => (people.teams.find((t) => t.id === tid)?.userIds || []).includes(u.id)))).map((u) => <option key={u.id} value={u.id}>{nameOf(u)}</option>)}
+            </select></label>
+          <div className="rv-add-foot"><button className="secondary" onClick={() => setAssignOpen(false)}>Cancel</button><button className="primary" disabled={busy || !people || (sameList(teamSel, r.ownerTeamIds || []) && respSel === (r.responsibleId || ""))} onClick={saveAssign}>Save</button></div>
         </section>
       )}
 
@@ -504,7 +556,7 @@ function ReviewDetail({ id, me, notify, onChanged }) {
         <div className="rv-sec-head"><h3>Reviewers <small>{r.counts.approved} of {r.counts.total} approved</small></h3></div>
         <div className="rv-progress" aria-hidden><i className="ok" style={{ width: `${(r.counts.approved / Math.max(1, r.counts.total)) * 100}%` }} /><i className="chg" style={{ width: `${(r.counts.changes / Math.max(1, r.counts.total)) * 100}%` }} /></div>
         {r.teams.length > 0 && <div className="rv-teams">{r.teams.map((t) => <span key={t.id} className="chip-link"><Users size={12} /> {t.name}</span>)}</div>}
-        {!r.reviewers.length && <small className="muted">{r.ownerTeam ? `Nobody is assigned yet. Anyone in the ${r.ownerTeam.name} team can take it or hand it to a teammate.` : "No reviewers on this request."}</small>}
+        {!r.reviewers.length && <small className="muted">{r.ownerTeam ? `Nobody is assigned yet. Anyone in ${ownerOf(r)} can take it or hand it to a teammate.` : "No reviewers on this request."}</small>}
         <ul className="rv-reviewers">
           {r.reviewers.map((x) => { const d = DECISION[x.decision]; return (
             <li key={x.userId}>
@@ -587,6 +639,7 @@ export default function ReviewsPage({ me, notify }) {
   const [q, setQ] = useState("");
   const [fStatus, setFStatus] = useState("");
   const [fTeam, setFTeam] = useState("");
+  const [fClient, setFClient] = useState("");
   const [fResp, setFResp] = useState(""); // "" anyone | me | none
   const [showNew, setShowNew] = useState(false);
   const openId = new URLSearchParams(loc.search).get("open");
@@ -604,13 +657,15 @@ export default function ReviewsPage({ me, notify }) {
       all,
     };
   }, [rows]);
-  const teamOptions = useMemo(() => [...new Map((rows || []).filter((r) => r.ownerTeam).map((r) => [r.ownerTeam.id, r.ownerTeam.name])).entries()], [rows]);
-  const filtering = !!(fStatus || fTeam || fResp);
+  const teamOptions = useMemo(() => [...new Map((rows || []).flatMap((r) => r.ownerTeams || []).map((t) => [t.id, t.name])).entries()], [rows]);
+  const clientOptions = useMemo(() => [...new Map((rows || []).filter((r) => r.client).map((r) => [r.client.id, r.client.name])).entries()].sort((a, b) => a[1].localeCompare(b[1])), [rows]);
+  const filtering = !!(fStatus || fTeam || fResp || fClient);
   useEffect(() => { if (rows && tab === "todo" && !groups.todo.length && groups.mine.length) setTab("mine"); }, [rows]); // eslint-disable-line react-hooks/exhaustive-deps
-  const hay = (r) => [r.title, nameOf(r.requester), r.submitterTeam?.name, r.ownerTeam?.name, r.responsible ? nameOf(r.responsible) : "", ...(r.products || [])].join(" ").toLowerCase();
+  const hay = (r) => [r.key, r.client?.name, r.title, nameOf(r.requester), r.submitterTeam?.name, (r.ownerTeams || []).map((t) => t.name).join(" "), r.responsible ? nameOf(r.responsible) : "", ...(r.products || [])].join(" ").toLowerCase();
   const shown = (groups[tab] || []).filter((r) => (!q || hay(r).includes(q.toLowerCase()))
     && (!fStatus || r.status === fStatus)
-    && (!fTeam || r.ownerTeamId === fTeam)
+    && (!fTeam || (r.ownerTeamIds || []).includes(fTeam))
+    && (!fClient || r.organizationId === fClient)
     && (!fResp || (fResp === "me" ? r.isResponsible : !r.responsibleId)));
   const select = (id) => navigate(id ? `/reviews?open=${id}` : "/reviews", { replace: true });
 
@@ -626,12 +681,13 @@ export default function ReviewsPage({ me, notify }) {
           <div className="rv-tabs" role="tablist">{tabs.map(([k, label, n]) => <button key={k} role="tab" aria-selected={tab === k} className={tab === k ? "on" : ""} onClick={() => setTab(k)}>{label}{n > 0 && <i>{n}</i>}</button>)}</div>
           {can(me, "review.request") && <button className="primary rv-new-btn" onClick={() => setShowNew(true)}><Plus size={16} /> New review</button>}
         </div>
-        <div className="rv-search wide"><Search size={15} /><input value={q} onChange={(e) => setQ(e.target.value)} placeholder="Search title, product, team or person" aria-label="Search reviews" /></div>
+        <div className="rv-search wide"><Search size={15} /><input value={q} onChange={(e) => setQ(e.target.value)} placeholder="Search number, client, title, product…" aria-label="Search reviews" /></div>
         <div className="rv-filters">
           <select value={fStatus} onChange={(e) => setFStatus(e.target.value)} aria-label="Filter by status"><option value="">Any status</option>{Object.entries(STATUS).map(([k, v]) => <option key={k} value={k}>{v.label}</option>)}</select>
+          <select value={fClient} onChange={(e) => setFClient(e.target.value)} aria-label="Filter by client"><option value="">Any client</option>{clientOptions.map(([id, name]) => <option key={id} value={id}>{name}</option>)}</select>
           <select value={fTeam} onChange={(e) => setFTeam(e.target.value)} aria-label="Filter by owning team"><option value="">Any team</option>{teamOptions.map(([id, name]) => <option key={id} value={id}>{name}</option>)}</select>
           <select value={fResp} onChange={(e) => setFResp(e.target.value)} aria-label="Filter by responsible reviewer"><option value="">Anyone responsible</option><option value="me">Me</option><option value="none">Not assigned</option></select>
-          {filtering && <button type="button" className="rv-clear" onClick={() => { setFStatus(""); setFTeam(""); setFResp(""); }}>Clear</button>}
+          {filtering && <button type="button" className="rv-clear" onClick={() => { setFStatus(""); setFTeam(""); setFResp(""); setFClient(""); }}>Clear</button>}
         </div>
         <div className="rv-rows">
           {rows === null && <small className="muted pad">Loading…</small>}
@@ -642,18 +698,19 @@ export default function ReviewsPage({ me, notify }) {
             const st = STATUS[r.status];
             return (
               <button key={r.id} className={"rv-row" + (openId === r.id ? " on" : "")} onClick={() => select(r.id)}>
+                <span className="rv-row-id">{r.key && <span className="rv-key sm">{r.key}</span>}{r.client && <span className="rv-client sm"><Building2 size={11} /> {r.client.name}</span>}</span>
                 <span className="rv-row-top"><b>{r.title}</b><span className={"rv-status " + st.cls}>{st.label}</span></span>
                 <span className="rv-row-sub">
                   <span>{r.isRequester ? "You" : nameOf(r.requester)}{r.submitterTeam ? ` (${r.submitterTeam.name})` : ""}</span><span>·</span><span>v{r.version}</span><span>·</span><span>{r.itemCount} item{r.itemCount === 1 ? "" : "s"}</span>
                   {r.dueDate && <><span>·</span><span className={isLate(r) ? "late" : ""}>due {fmtDate(r.dueDate)}</span></>}
                 </span>
                 <span className="rv-row-own">
-                  <span title="Owning team"><Users size={12} /> {ownerOf(r) || "No team"}</span>
+                  <span title="Teams"><Users size={12} /> {ownerOf(r) || "No team"}</span>
                   <span title="Responsible reviewer"><UserCheck size={12} /> {r.responsible ? (r.isResponsible ? "You" : nameOf(r.responsible)) : "Not assigned"}</span>
                 </span>
                 {r.products?.length > 0 && <span className="rv-row-prods"><Package size={12} /> {r.products.slice(0, 2).join(", ")}{r.products.length > 2 ? ` +${r.products.length - 2}` : ""}</span>}
                 <span className="rv-row-next">{r.pendingAction?.text}</span>
-                <span className="rv-row-bar"><i className="ok" style={{ width: `${(r.counts.approved / Math.max(1, r.counts.total)) * 100}%` }} /><i className="chg" style={{ width: `${(r.counts.changes / Math.max(1, r.counts.total)) * 100}%` }} /><em>{r.counts.approved}/{r.counts.total}</em></span>
+                <span className="rv-row-prog"><span className="rv-row-bar"><i className="ok" style={{ width: `${(r.counts.approved / Math.max(1, r.counts.total)) * 100}%` }} /><i className="chg" style={{ width: `${(r.counts.changes / Math.max(1, r.counts.total)) * 100}%` }} /></span><em>{r.counts.approved}/{r.counts.total}</em></span>
                 {r.myDecision === "PENDING" && live(r) && <span className="rv-you">Waiting for you</span>}
               </button>
             );

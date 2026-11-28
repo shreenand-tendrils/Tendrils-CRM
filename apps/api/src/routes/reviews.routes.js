@@ -12,10 +12,10 @@ import { addTicketComment } from '../services/index.js';
 import { loadVisibleTicket } from '../services/tickets.service.js';
 import {
   computeStatus, normalizeLinks, parseDue, todayUtc, jsonList, resolveReviewers, reviewInclude, loadReview, shape,
-  canSeeReview, refreshStatus, pingReview, teamNames, linkedTicket, activeInternalTeam, assertResponsible, teamStaffIds,
+  canSeeReview, refreshStatus, pingReview, teamNames, linkedTicket, activeInternalTeams, assertResponsible, teamStaffIds, orgNames, activeClient, allocateReviewKey,
 } from '../services/reviews.service.js';
 import { REACTION_EMOJIS, groupReactions } from '../services/chatLogic.js';
-import { REPLYABLE_KINDS, replyTarget, canEditComment, parseProducts, cleanProduct, canAssignReview, canClearTeam, canShareWithClient, clientShareBody, distinctProducts } from '../services/reviewRules.js';
+import { REPLYABLE_KINDS, replyTarget, canEditComment, parseProducts, cleanProduct, canAssignReview, canClearTeam, canShareWithClient, clientShareBody, distinctProducts, ownerTeamIdsOf, cleanTeamIds, assignmentAudience } from '../services/reviewRules.js';
 
 const router = Router();
 router.use('/reviews', requireInternal); // product reviews are staff-only
@@ -44,17 +44,18 @@ async function myInternalTeamIds(req) {
 }
 
 /** Timeline rows for one action. createdAt is spaced by 1 ms so rows written together keep their order. */
-const rlog = (req, r, action, summary, metadata) => logActivity({ actorId: me(req), organizationId: null, entityType: 'ProductReview', entityId: r.id, action, summary: `${summary}: ${r.title}`, metadata });
+const rlog = (req, r, action, summary, metadata) => logActivity({ actorId: me(req), organizationId: null, entityType: 'ProductReview', entityId: r.id, action, summary: `${summary}: ${r.key ? r.key + ' ' : ''}${r.title}`, metadata });
 const eventRows = (reviewId, authorId, version, events) => {
   const base = Date.now();
   return events.map((e, i) => ({ reviewId, authorId, version, kind: e.kind, body: e.body, createdAt: new Date(base + i) }));
 };
 
 /** A ticket that may be linked for client approval: one this person can open (existing ticket access), client-visible, client org, not closed. */
-async function assertClientTicket(req, ticketId) {
+async function assertClientTicket(req, ticketId, organizationId = null) {
   await loadVisibleTicket(ctxOf(req), ticketId); // same access rule as the ticket itself: unknown or hidden tickets are a 404
   const t = await linkedTicket(ticketId);
   if (!t || t.organization?.type !== 'CLIENT' || t.visibility !== 'CLIENT' || t.status === 'CLOSED') throw new AppError('Link an open client ticket that the client can see.', 400, 'REVIEW_BAD_TICKET');
+  if (organizationId && t.organization?.id !== organizationId) throw new AppError('That ticket belongs to a different client than this review.', 400, 'REVIEW_TICKET_CLIENT_MISMATCH');
   return t;
 }
 
@@ -75,7 +76,7 @@ async function mustLoad(req, id, { requester = false } = {}) {
 
 // People and teams the "new review" form can choose from.
 router.get('/reviews/people', async (req, res) => {
-  const [teams, users] = await Promise.all([
+  const [teams, users, clients] = await Promise.all([
     prisma.team.findMany({
       where: { isActive: true, organization: { type: 'INTERNAL' } }, orderBy: { name: 'asc' },
       select: { id: true, name: true, members: { select: { membership: { select: { userId: true, isActive: true } } } } },
@@ -84,9 +85,10 @@ router.get('/reviews/people', async (req, res) => {
       where: { memberships: { some: { isActive: true, role: { in: ['PLATFORM_ADMIN', 'EMPLOYEE'] }, organization: { type: 'INTERNAL', isActive: true } } } },
       orderBy: { name: 'asc' }, select: { id: true, name: true, email: true },
     }),
+    prisma.organization.findMany({ where: { type: 'CLIENT', isActive: true }, orderBy: { name: 'asc' }, select: { id: true, name: true, slug: true } }),
   ]);
   res.json({
-    users, myTeamIds: myTeams(req),
+    users, clients, myTeamIds: myTeams(req),
     teams: teams.map((t) => ({ id: t.id, name: t.name, userIds: t.members.filter((m) => m.membership.isActive).map((m) => m.membership.userId) })),
   });
 });
@@ -94,12 +96,13 @@ router.get('/reviews/people', async (req, res) => {
 // All reviews I can see: ones I asked for, ones waiting on me, and (admins) everything.
 router.get('/reviews', async (req, res) => {
   const teamIds = myTeams(req);
-  const where = isAdmin(req) ? {} : { OR: [{ requesterId: me(req) }, { reviewers: { some: { userId: me(req) } } }, ...(teamIds.length ? [{ ownerTeamId: { in: teamIds } }] : [])] };
+  const where = isAdmin(req) ? {} : { OR: [{ requesterId: me(req) }, { reviewers: { some: { userId: me(req) } } }, ...(teamIds.length ? [{ ownerTeamId: { in: teamIds } }, { ownerTeamIds: { hasSome: teamIds } }] : [])] };
   const rows = await prisma.productReview.findMany({ where, include: { requester: reviewInclude.requester, reviewers: reviewInclude.reviewers, items: { select: { id: true, version: true, kind: true, productName: true } } }, orderBy: { updatedAt: 'desc' }, take: 300 });
-  const names = await teamNames(rows.flatMap((r) => [r.ownerTeamId, r.submitterTeamId]));
+  const names = await teamNames(rows.flatMap((r) => [...ownerTeamIdsOf(r), r.submitterTeamId]));
+  const orgs = await orgNames(rows.map((r) => r.organizationId));
   res.json(rows.map((r) => ({
-    ...shape(r, names), itemCount: r.items.filter((i) => i.version === r.version).length, isRequester: r.requesterId === me(req),
-    forMyTeam: !!r.ownerTeamId && teamIds.includes(r.ownerTeamId), isResponsible: !!r.responsibleId && r.responsibleId === me(req),
+    ...shape(r, names, orgs), itemCount: r.items.filter((i) => i.version === r.version).length, isRequester: r.requesterId === me(req),
+    forMyTeam: ownerTeamIdsOf(r).some((t) => teamIds.includes(t)), isResponsible: !!r.responsibleId && r.responsibleId === me(req),
     myDecision: r.reviewers.find((x) => x.userId === me(req))?.decision || null,
   })));
 });
@@ -113,14 +116,23 @@ router.post('/reviews', requirePermission('review.request'), withFiles, async (r
     if (!links.length && !uploaded.length) throw new AppError('Add at least one link or file to review.', 400, 'REVIEW_EMPTY');
     const dueDate = parseDue(req.body.dueDate);
     if (dueDate && dueDate < todayUtc()) throw new AppError('The due date cannot be in the past.', 400, 'REVIEW_BAD_DUE');
+
+    // Client: required (it decides the review number, like a ticket). A linked client ticket can supply it.
+    const ticketId = cleanText(req.body.ticketId, 60) || null;
+    let organizationId = cleanText(req.body.organizationId, 60) || null;
+    const ticket = ticketId ? await assertClientTicket(req, ticketId, organizationId) : null;
+    if (!organizationId && ticket) organizationId = ticket.organization.id;
+    const client = await activeClient(organizationId);
+
     const teamIds = jsonList(req.body.teamIds);
     const reviewerIds = await resolveReviewers({ teamIds, userIds: jsonList(req.body.reviewerIds), requesterId: me(req) });
 
-    // Team ownership: route to one owning team without turning every member into a reviewer; optionally name the responsible person.
-    const ownerTeam = cleanText(req.body.ownerTeamId, 60) ? await activeInternalTeam(cleanText(req.body.ownerTeamId, 60)) : null;
+    // Handling teams: one or many. Nobody becomes a reviewer just by being in a team; the team (or the named person) picks it up.
+    const ownerTeams = await activeInternalTeams(cleanTeamIds(req.body.ownerTeamIds ?? req.body.ownerTeamId));
+    const ownerTeamIds = ownerTeams.map((t) => t.id);
     const responsibleId = cleanText(req.body.responsibleId, 60) || null;
-    if (responsibleId) await assertResponsible({ userId: responsibleId, ownerTeamId: ownerTeam?.id, requesterId: me(req) });
-    if (!reviewerIds.length && !ownerTeam && !responsibleId) throw new AppError('Choose a team or at least one reviewer (someone other than you).', 400, 'REVIEW_NO_REVIEWERS');
+    if (responsibleId) await assertResponsible({ userId: responsibleId, ownerTeamIds, requesterId: me(req) });
+    if (!reviewerIds.length && !ownerTeams.length && !responsibleId) throw new AppError('Choose a team or at least one reviewer (someone other than you).', 400, 'REVIEW_NO_REVIEWERS');
 
     // Submitter team: one of the requester's own internal teams (picked, or the only one they have).
     const mine = await myInternalTeamIds(req);
@@ -128,17 +140,16 @@ router.post('/reviews', requirePermission('review.request'), withFiles, async (r
     if (submitterTeamId && !mine.includes(submitterTeamId)) throw new AppError('You can only submit on behalf of a team you belong to.', 400, 'REVIEW_BAD_SUBMITTER_TEAM');
     if (!submitterTeamId && mine.length === 1) submitterTeamId = mine[0];
 
-    const ticketId = cleanText(req.body.ticketId, 60) || null;
-    const ticket = ticketId ? await assertClientTicket(req, ticketId) : null;
-
     const slots = [...reviewerIds.map((userId) => ({ userId, assigned: false })), ...(responsibleId && !reviewerIds.includes(responsibleId) ? [{ userId: responsibleId, assigned: true }] : [])];
     const responsibleUser = responsibleId ? await prisma.user.findUnique({ where: { id: responsibleId }, select: { name: true, email: true } }) : null;
+    const teamLabel = ownerTeams.map((t) => t.name).join(', ');
     const review = await prisma.$transaction(async (tx) => {
-      const created = await tx.productReview.create({ data: { title, description: cleanText(req.body.description, 4000) || null, dueDate, requesterId: me(req), teamIds, ownerTeamId: ownerTeam?.id || null, submitterTeamId, responsibleId, ticketId: ticket?.id || null, reviewers: { create: slots } } });
+      const key = await allocateReviewKey(tx, client);
+      const created = await tx.productReview.create({ data: { key, organizationId: client.id, title, description: cleanText(req.body.description, 4000) || null, dueDate, requesterId: me(req), teamIds, ownerTeamId: ownerTeamIds[0] || null, ownerTeamIds, submitterTeamId, responsibleId, ticketId: ticket?.id || null, reviewers: { create: slots } } });
       await tx.productReviewItem.createMany({ data: await itemRows({ reviewId: created.id, version: 1, addedById: me(req), links, uploaded, fileProducts: parseProducts(req.body.fileProducts) }) });
       await tx.productReviewComment.createMany({ data: eventRows(created.id, me(req), 1, [
-        { kind: 'SYSTEM', body: 'Asked for a review' },
-        ...(ownerTeam ? [{ kind: 'ROUTED', body: `Sent to the ${ownerTeam.name} team` }] : []),
+        { kind: 'SYSTEM', body: `Asked for a review (${key}) for ${client.name}` },
+        ...(ownerTeams.length ? [{ kind: 'ROUTED', body: `Sent to the ${teamLabel} team${ownerTeams.length > 1 ? 's' : ''}` }] : []),
         ...(responsibleUser ? [{ kind: 'ASSIGNED', body: `${personName(responsibleUser)} is responsible for reviewing` }] : []),
         ...(ticket ? [{ kind: 'SYSTEM', body: `Linked to client ticket ${ticket.key}` }] : []),
       ]) });
@@ -146,17 +157,20 @@ router.post('/reviews', requirePermission('review.request'), withFiles, async (r
     });
     const full = await loadReview(review.id, viewerOf(req));
     const log = (action, summary, metadata) => logActivity({ actorId: me(req), organizationId: null, entityType: 'ProductReview', entityId: review.id, action, summary, metadata });
-    log('review.created', `Asked for a review: ${title}`, { ownerTeamId: ownerTeam?.id || null, submitterTeamId, responsibleId, ticketId: ticket?.id || null });
-    if (ownerTeam) log('review.routed', `Sent to the ${ownerTeam.name} team: ${title}`, { ownerTeamId: ownerTeam.id });
-    if (responsibleId) log('review.assigned', `${personName(responsibleUser)} assigned as responsible reviewer: ${title}`, { responsibleId });
+    log('review.created', `Asked for a review ${full.key}: ${title}`, { key: full.key, organizationId: client.id, ownerTeamIds, submitterTeamId, responsibleId, ticketId: ticket?.id || null });
+    if (ownerTeams.length) log('review.routed', `Sent to the ${teamLabel} team${ownerTeams.length > 1 ? 's' : ''}: ${full.key} ${title}`, { ownerTeamIds });
+    if (responsibleId) log('review.assigned', `${personName(responsibleUser)} assigned as responsible reviewer: ${full.key} ${title}`, { responsibleId });
+
     const v1 = full.items.filter((i) => i.version === 1);
     const who = req.currentUser.name || req.currentUser.email;
-    pingReview({ userIds: reviewerIds, actorId: me(req), review: full, kind: 'request', items: v1, title: `Review requested: ${title}`, body: `${who} asked you to review "${title}".` });
-    if (responsibleId && !reviewerIds.includes(responsibleId)) pingReview({ userIds: [responsibleId], actorId: me(req), review: full, kind: 'assigned', items: v1, title: `Review assigned to you: ${title}`, body: `${who} made you the responsible reviewer for "${title}".` });
-    if (ownerTeam && !responsibleId) { // nobody named yet: the team hears it is waiting for someone to pick it up
-      const heard = new Set([...reviewerIds, me(req)]);
-      pingReview({ userIds: (await teamStaffIds(ownerTeam.id)).filter((id) => !heard.has(id)), actorId: me(req), review: full, kind: 'routed', items: v1, title: `Review waiting for the ${ownerTeam.name} team: ${title}`, body: `${who} sent "${title}" to your team. Someone needs to take it.` });
-    }
+    const label = `${full.key} · ${title}`;
+    pingReview({ userIds: reviewerIds, actorId: me(req), review: full, kind: 'request', items: v1, title: `Review requested: ${label}`, body: `${who} asked you to review "${title}" for ${client.name}.` });
+    // Assigned: only that person is told. Not assigned: every member of every chosen team is told it is waiting.
+    const heard = new Set(reviewerIds);
+    const teamStaff = responsibleId || !ownerTeamIds.length ? [] : (await teamStaffIds(ownerTeamIds)).filter((id) => !heard.has(id));
+    const aud = assignmentAudience({ responsibleId: responsibleId && !reviewerIds.includes(responsibleId) ? responsibleId : null, teamStaff, requesterId: me(req) });
+    if (aud.kind === 'assigned' && aud.userIds.length) pingReview({ userIds: aud.userIds, actorId: me(req), review: full, kind: 'assigned', items: v1, title: `Review assigned to you: ${label}`, body: `${who} made you the responsible reviewer for "${title}" (${client.name}).` });
+    if (aud.kind === 'routed' && aud.userIds.length) pingReview({ userIds: aud.userIds, actorId: me(req), review: full, kind: 'routed', items: v1, title: `Review waiting for your team: ${label}`, body: `${who} sent "${title}" (${client.name}) to ${teamLabel}. Someone needs to take it.` });
     res.status(201).json(full);
   } catch (e) { await discardAll(uploaded); throw e; }
 });
@@ -328,24 +342,33 @@ router.post('/reviews/:id/reopen', async (req, res) => {
   res.json(await loadReview(r.id, viewerOf(req)));
 });
 
-// Route to a team and/or name the responsible reviewer. Nothing is deleted: every change adds a timeline row and an activity entry.
-// Who: the requester, admins and people in the owning team. A team member picks (or takes) the reviewer from the team without every member becoming a reviewer.
+// Route to one or more teams and/or name the responsible reviewer. Nothing is deleted: every change adds a timeline row and an activity entry.
+// Who: the requester, admins and people in an owning team. A team member picks (or takes) the reviewer from the teams without every member becoming a reviewer.
 router.post('/reviews/:id/assign', async (req, res) => {
   const r = await mustLoad(req, req.params.id);
   if (r.status === 'CANCELLED') throw new AppError('This review was withdrawn.', 409);
   const who = { userId: me(req), isAdmin: isAdmin(req), myTeamIds: myTeams(req) };
-  if (!canAssignReview(r, who)) throw new AppError('Only the requester, an admin or someone in the owning team can assign this review.', 403, 'REVIEW_ASSIGN_FORBIDDEN');
+  if (!canAssignReview(r, who)) throw new AppError('Only the requester, an admin or someone in an owning team can assign this review.', 403, 'REVIEW_ASSIGN_FORBIDDEN');
 
-  const hasTeam = Object.prototype.hasOwnProperty.call(req.body, 'ownerTeamId');
-  const hasResp = Object.prototype.hasOwnProperty.call(req.body, 'responsibleId');
-  const nextTeamId = hasTeam ? cleanText(req.body.ownerTeamId, 60) || null : r.ownerTeamId;
-  const teamChanged = nextTeamId !== r.ownerTeamId;
-  if (teamChanged && !nextTeamId && !canClearTeam(r, who)) throw new AppError('Only the requester or an admin can take the team off a review. Send it to another team instead.', 403, 'REVIEW_TEAM_CLEAR_FORBIDDEN');
-  const nextTeam = nextTeamId ? await activeInternalTeam(nextTeamId) : null;
-  // A new team starts with nobody responsible unless one is named in the same request.
-  const nextRespId = hasResp ? cleanText(req.body.responsibleId, 60) || null : (teamChanged ? null : r.responsibleId);
-  if (nextTeamId === r.ownerTeamId && nextRespId === r.responsibleId) throw new AppError('Nothing to change.', 400, 'REVIEW_ASSIGN_NOOP');
-  const nextResp = nextRespId ? await assertResponsible({ userId: nextRespId, ownerTeamId: nextTeamId, requesterId: r.requesterId }) : null;
+  const has = (k) => Object.prototype.hasOwnProperty.call(req.body, k);
+  const hasTeams = has('ownerTeamIds') || has('ownerTeamId');
+  const hasResp = has('responsibleId');
+  const prevTeamIds = ownerTeamIdsOf(r);
+  const nextTeamIds = hasTeams ? cleanTeamIds(has('ownerTeamIds') ? req.body.ownerTeamIds : req.body.ownerTeamId) : prevTeamIds;
+  const sameTeams = nextTeamIds.length === prevTeamIds.length && nextTeamIds.every((t) => prevTeamIds.includes(t));
+  const removed = prevTeamIds.filter((t) => !nextTeamIds.includes(t));
+  const added = nextTeamIds.filter((t) => !prevTeamIds.includes(t));
+  if (!sameTeams && !nextTeamIds.length && !canClearTeam(r, who)) throw new AppError('Only the requester or an admin can take every team off a review. Send it to another team instead.', 403, 'REVIEW_TEAM_CLEAR_FORBIDDEN');
+  const nextTeams = await activeInternalTeams(nextTeamIds);
+  // The responsible reviewer stays only while they are still in one of the teams (when teams changed); otherwise nobody is responsible unless one is named now.
+  let keepResp = r.responsibleId;
+  if (!sameTeams && keepResp && nextTeamIds.length) {
+    const still = await prisma.user.findFirst({ where: { id: keepResp, memberships: { some: { isActive: true, teamMemberships: { some: { teamId: { in: nextTeamIds } } } } } }, select: { id: true } });
+    if (!still) keepResp = null;
+  }
+  const nextRespId = hasResp ? cleanText(req.body.responsibleId, 60) || null : keepResp;
+  if (sameTeams && nextRespId === r.responsibleId) throw new AppError('Nothing to change.', 400, 'REVIEW_ASSIGN_NOOP');
+  const nextResp = nextRespId ? await assertResponsible({ userId: nextRespId, ownerTeamIds: nextTeamIds, requesterId: r.requesterId }) : null;
 
   const oldSlot = r.responsibleId ? r.reviewers.find((x) => x.userId === r.responsibleId) : null;
   const respChanged = nextRespId !== r.responsibleId;
@@ -353,33 +376,37 @@ router.post('/reviews/:id/assign', async (req, res) => {
   const dropOld = respChanged && oldSlot && oldSlot.assigned && oldSlot.decision === 'PENDING';
   const keepsSlot = (id) => r.reviewers.some((x) => x.userId === id && !(dropOld && x.userId === r.responsibleId));
   const remaining = r.reviewers.filter((x) => !(dropOld && x.userId === r.responsibleId)).length + (nextRespId && !keepsSlot(nextRespId) ? 1 : 0);
-  if (!remaining && !nextTeamId) throw new AppError('A review needs a team or at least one reviewer.', 400, 'REVIEW_NO_REVIEWERS');
+  if (!remaining && !nextTeamIds.length) throw new AppError('A review needs a team or at least one reviewer.', 400, 'REVIEW_NO_REVIEWERS');
 
   const oldResp = r.responsibleId ? await prisma.user.findUnique({ where: { id: r.responsibleId }, select: { id: true, name: true, email: true } }) : null;
-  const oldTeam = r.ownerTeamId ? (await teamNames([r.ownerTeamId]))[r.ownerTeamId] : null;
+  const names = await teamNames([...prevTeamIds, ...nextTeamIds]);
+  const list = (ids) => ids.map((t) => names[t]?.name).filter(Boolean).join(', ');
   const events = [];
-  if (teamChanged) events.push({ kind: 'ROUTED', body: nextTeam ? (oldTeam ? `Moved from the ${oldTeam.name} team to the ${nextTeam.name} team` : `Sent to the ${nextTeam.name} team`) : `Taken off the ${oldTeam?.name || ''} team`.replace('  ', ' ') });
+  if (!sameTeams) events.push({ kind: 'ROUTED', body: nextTeamIds.length ? (prevTeamIds.length ? `Teams changed: now ${list(nextTeamIds)}${removed.length ? ` (removed ${list(removed)})` : ''}` : `Sent to ${list(nextTeamIds)}`) : `Taken off ${list(prevTeamIds)}` });
   if (respChanged) events.push({ kind: oldResp ? 'REASSIGNED' : 'ASSIGNED', body: nextResp ? (oldResp ? `Reassigned from ${personName(oldResp)} to ${personName(nextResp)}` : `${personName(nextResp)} is responsible for reviewing`) : `${personName(oldResp)} is no longer responsible` });
 
   await prisma.$transaction(async (tx) => {
     if (dropOld) await tx.productReviewer.delete({ where: { reviewId_userId: { reviewId: r.id, userId: r.responsibleId } } });
     if (nextRespId && !r.reviewers.some((x) => x.userId === nextRespId)) await tx.productReviewer.create({ data: { reviewId: r.id, userId: nextRespId, assigned: true } });
-    await tx.productReview.update({ where: { id: r.id }, data: { ownerTeamId: nextTeamId, responsibleId: nextRespId } });
+    await tx.productReview.update({ where: { id: r.id }, data: { ownerTeamId: nextTeamIds[0] || null, ownerTeamIds: nextTeamIds, responsibleId: nextRespId } });
     await tx.productReviewComment.createMany({ data: eventRows(r.id, me(req), r.version, events) });
   });
   await refreshStatus(r.id);
   const full = await loadReview(r.id, viewerOf(req));
-  if (teamChanged) rlog(req, r, 'review.routed', nextTeam ? `Sent to the ${nextTeam.name} team` : 'Taken off its team', { from: r.ownerTeamId, to: nextTeamId });
+  if (!sameTeams) rlog(req, r, 'review.routed', nextTeamIds.length ? `Sent to ${list(nextTeamIds)}` : 'Taken off its teams', { from: prevTeamIds, to: nextTeamIds });
   if (respChanged) rlog(req, r, oldResp ? 'review.reassigned' : 'review.assigned', nextResp ? `${personName(nextResp)} is now responsible` : 'Responsible reviewer removed', { from: r.responsibleId, to: nextRespId });
 
   const actor = req.currentUser.name || req.currentUser.email;
   const items = full.items.filter((i) => i.version === full.version);
-  if (nextResp) pingReview({ userIds: [nextResp.id], actorId: me(req), review: full, kind: 'assigned', items, title: `Review assigned to you: ${r.title}`, body: `${actor} made you the responsible reviewer for "${r.title}".` });
-  else if (teamChanged && nextTeam) { // moved to a team with nobody named yet: the team hears it needs someone
-    pingReview({ userIds: await teamStaffIds(nextTeam.id), actorId: me(req), review: full, kind: 'routed', items, title: `Review waiting for the ${nextTeam.name} team: ${r.title}`, body: `${actor} sent "${r.title}" to your team. Someone needs to take it.` });
-  }
-  if (respChanged && oldResp) pingReview({ userIds: [oldResp.id], actorId: me(req), review: full, kind: 'comment', title: `You are no longer responsible for: ${r.title}`, body: nextResp ? `${actor} reassigned it to ${personName(nextResp)}.` : `${actor} removed the responsible reviewer.` });
-  pingReview({ userIds: [r.requesterId], actorId: me(req), review: full, kind: 'comment', title: `Review ${nextResp ? 'assigned' : 'routed'}: ${r.title}`, body: events.map((e) => e.body).join('. ') });
+  const label = `${full.key || ''} ${r.title}`.trim();
+  const clientName = full.client?.name ? ` (${full.client.name})` : '';
+  // Assigned: only that person is told. Nobody named: every member of the newly added teams (or all teams if nobody was responsible before) is told.
+  const audTeams = !nextRespId ? (added.length ? added : (respChanged ? nextTeamIds : [])) : [];
+  const aud = assignmentAudience({ responsibleId: nextRespId, teamStaff: audTeams.length ? await teamStaffIds(audTeams) : [], requesterId: me(req) });
+  if (aud.kind === 'assigned' && nextResp && respChanged) pingReview({ userIds: aud.userIds, actorId: me(req), review: full, kind: 'assigned', items, title: `Review assigned to you: ${label}`, body: `${actor} made you the responsible reviewer for "${r.title}"${clientName}.` });
+  if (aud.kind === 'routed' && aud.userIds.length) pingReview({ userIds: aud.userIds, actorId: me(req), review: full, kind: 'routed', items, title: `Review waiting for your team: ${label}`, body: `${actor} sent "${r.title}"${clientName} to ${list(audTeams)}. Someone needs to take it.` });
+  if (respChanged && oldResp) pingReview({ userIds: [oldResp.id], actorId: me(req), review: full, kind: 'comment', title: `You are no longer responsible for: ${label}`, body: nextResp ? `${actor} reassigned it to ${personName(nextResp)}.` : `${actor} removed the responsible reviewer.` });
+  pingReview({ userIds: [r.requesterId], actorId: me(req), review: full, kind: 'comment', title: `Review ${nextResp ? 'assigned' : 'routed'}: ${label}`, body: events.map((e) => e.body).join('. ') });
   res.json(full);
 });
 
@@ -390,7 +417,7 @@ router.post('/reviews/:id/ticket', async (req, res) => {
   if (r.status === 'CANCELLED') throw new AppError('This review was withdrawn.', 409);
   const ticketId = cleanText(req.body.ticketId, 60) || null;
   if (ticketId === r.ticketId) throw new AppError('Nothing to change.', 400, 'REVIEW_ASSIGN_NOOP');
-  const ticket = ticketId ? await assertClientTicket(req, ticketId) : null;
+  const ticket = ticketId ? await assertClientTicket(req, ticketId, r.organizationId) : null;
   await prisma.$transaction([
     prisma.productReview.update({ where: { id: r.id }, data: { ticketId: ticket?.id || null, sharedWithClientAt: null } }),
     prisma.productReviewComment.createMany({ data: eventRows(r.id, me(req), r.version, [{ kind: 'SYSTEM', body: ticket ? `Linked to client ticket ${ticket.key}` : 'Unlinked the client ticket' }]) }),

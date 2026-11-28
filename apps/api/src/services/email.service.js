@@ -143,9 +143,11 @@ export function sendReviewEmail({ to, name, kind, review, items = [], note, acto
   const due = review.dueDate ? `<p style="margin:4px 0;color:#555">Due <b>${esc(ddmmyy(review.dueDate))}</b></p>` : '';
   const quote = note ? `<blockquote style="border-left:3px solid #5746e8;margin:10px 0;padding:6px 12px;color:#444">${esc(note).replace(/\n/g, '<br>')}</blockquote>` : '';
   const desc = review.description && ['request', 'version'].includes(kind) ? `<p style="color:#444">${esc(review.description).replace(/\n/g, '<br>')}</p>` : '';
+  const tag = review.key ? `[${review.key}] ` : '';
+  const clientLine = review.client?.name ? `<p style="margin:0 0 6px;color:#555">${review.key ? `<b>${esc(review.key)}</b> · ` : ''}Client: <b>${esc(review.client.name)}</b></p>` : (review.key ? `<p style="margin:0 0 6px;color:#555"><b>${esc(review.key)}</b></p>` : '');
   return sendMail({
-    to, subject: lines[0],
-    text: `${lines[1]}.\n\n${review.title}${review.dueDate ? `\nDue ${ddmmyy(review.dueDate)}` : ''}${note ? `\n\n"${note}"` : ''}\n\nOpen: ${url}`,
-    html: wrapBase(`<h3 style="margin:0 0 8px">${esc(review.title)}</h3><p>Hi ${esc(name || 'there')},</p><p>${esc(lines[1])}.</p>${desc}${quote}${due}${rows ? `<p style="margin:10px 0 4px"><b>What to look at</b></p><ul style="padding-left:18px;margin:0">${rows}</ul>${more}` : ''}${btn(url, kind === 'approved' || kind === 'changes' ? 'Open review' : 'Review now')}<p style="color:#888;font-size:12px">You are receiving this because of a product review in Tendrils.</p>`),
+    to, subject: `${tag}${lines[0]}`,
+    text: `${lines[1]}.\n\n${review.key ? review.key + ' · ' : ''}${review.title}${review.client?.name ? `\nClient: ${review.client.name}` : ''}${review.dueDate ? `\nDue ${ddmmyy(review.dueDate)}` : ''}${note ? `\n\n"${note}"` : ''}\n\nOpen: ${url}`,
+    html: wrapBase(`${clientLine}<h3 style="margin:0 0 8px">${esc(review.title)}</h3><p>Hi ${esc(name || 'there')},</p><p>${esc(lines[1])}.</p>${desc}${quote}${due}${rows ? `<p style="margin:10px 0 4px"><b>What to look at</b></p><ul style="padding-left:18px;margin:0">${rows}</ul>${more}` : ''}${btn(url, kind === 'approved' || kind === 'changes' ? 'Open review' : 'Review now')}<p style="color:#888;font-size:12px">You are receiving this because of a product review in Tendrils.</p>`),
   });
 }

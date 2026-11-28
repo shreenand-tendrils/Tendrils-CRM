@@ -65,13 +65,30 @@ export const jsonList = (v) => {
   try { const a = JSON.parse(v); return Array.isArray(a) ? a.map(String) : []; } catch { return v.split(',').map((x) => x.trim()).filter(Boolean); }
 };
 
-/** Requester, reviewers, admins, and (new) anyone in the team the review is routed to. myTeamIds is optional, so old call sites behave as before. */
-export const canSeeReview = (r, userId, isAdmin, myTeamIds = []) =>
-  isAdmin || r.requesterId === userId || (r.reviewers || []).some((x) => x.userId === userId) || Boolean(r.ownerTeamId && myTeamIds.includes(r.ownerTeamId));
+/** Every team a review is sent to (the list, plus the older single owner team). */
+export const ownerTeamIdsOf = (r = {}) => [...new Set([...(r.ownerTeamIds || []), r.ownerTeamId].filter(Boolean))];
+const inOwnerTeam = (r, myTeamIds = []) => ownerTeamIdsOf(r).some((t) => myTeamIds.includes(t));
 
-/** Who may route the review or pick/replace the responsible reviewer: admins, the requester, and people in the owning team. */
+/** Review numbers, like ticket keys: <CLIENT PREFIX>-R-0001. Prefix = first 3 letters of the client slug (same rule as tickets). */
+export const reviewPrefix = (slug = '') => (String(slug).replace(/[^a-z0-9]/gi, '').slice(0, 3).toUpperCase() || 'GEN');
+export const formatReviewKey = (prefix, n) => `${prefix}-R-${String(n).padStart(4, '0')}`;
+
+/** Clean a list of team ids from the form: strings only, no blanks, no duplicates. */
+export const cleanTeamIds = (v) => [...new Set(jsonList(v).map((x) => String(x).trim()).filter(Boolean))].slice(0, 12);
+
+/** Who gets the "assigned / waiting for your team" email. A named responsible reviewer is told alone; with nobody named, every member of every chosen team is told. */
+export function assignmentAudience({ responsibleId = null, teamStaff = [], requesterId = null } = {}) {
+  if (responsibleId) return { kind: 'assigned', userIds: responsibleId === requesterId ? [] : [responsibleId] };
+  return { kind: 'routed', userIds: [...new Set(teamStaff)].filter((id) => id && id !== requesterId) };
+}
+
+/** Requester, reviewers, admins, and anyone in a team the review is sent to. myTeamIds is optional, so old call sites behave as before. */
+export const canSeeReview = (r, userId, isAdmin, myTeamIds = []) =>
+  isAdmin || r.requesterId === userId || (r.reviewers || []).some((x) => x.userId === userId) || inOwnerTeam(r, myTeamIds);
+
+/** Who may route the review or pick/replace the responsible reviewer: admins, the requester, and people in an owning team. */
 export const canAssignReview = (r, { userId, isAdmin = false, myTeamIds = [] } = {}) =>
-  Boolean(isAdmin || r.requesterId === userId || (r.ownerTeamId && myTeamIds.includes(r.ownerTeamId)));
+  Boolean(isAdmin || r.requesterId === userId || inOwnerTeam(r, myTeamIds));
 
 /** Only admins and the requester may take the owning team away (a team member may hand it to another team, not remove it). */
 export const canClearTeam = (r, { userId, isAdmin = false } = {}) => Boolean(isAdmin || r.requesterId === userId);
