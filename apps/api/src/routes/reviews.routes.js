@@ -206,6 +206,55 @@ router.post('/reviews/:id/items', withFiles, async (req, res) => {
   } catch (e) { await discardAll(uploaded); throw e; }
 });
 
+// Rename / re-point / re-label one link or file of this review (the requester or an admin). The change is written to the timeline.
+router.patch('/reviews/:id/items/:itemId', async (req, res) => {
+  const r = await mustLoad(req, req.params.id);
+  if (!(r.requesterId === me(req) || isAdmin(req))) throw new AppError('Only the person who asked for this review can edit its files and links.', 403, 'REVIEW_REQUESTER_ONLY');
+  if (r.status === 'CANCELLED') throw new AppError('This review was withdrawn.', 409);
+  const item = await prisma.productReviewItem.findFirst({ where: { id: req.params.itemId, reviewId: r.id } });
+  if (!item) throw new AppError('Item not found', 404);
+  const has = (k) => Object.prototype.hasOwnProperty.call(req.body, k);
+  const data = {};
+  if (has('title')) {
+    const title = cleanText(req.body.title, 200);
+    if (!title) throw new AppError('Give it a name.', 400);
+    if (title !== item.title) data.title = title;
+  }
+  if (item.kind === 'LINK' && has('url')) {
+    const [l] = normalizeLinks([{ url: req.body.url }]);
+    if (!l) throw new AppError('Enter a valid link.', 400, 'REVIEW_BAD_LINK');
+    if (l.url !== item.url) data.url = l.url;
+  }
+  if (has('product')) {
+    const product = cleanProduct(req.body.product);
+    if (product !== (item.productName || null)) data.productName = product;
+  }
+  if (!Object.keys(data).length) throw new AppError('Nothing changed.', 400, 'REVIEW_ASSIGN_NOOP');
+  await prisma.$transaction([
+    prisma.productReviewItem.update({ where: { id: item.id }, data }),
+    prisma.productReviewComment.createMany({ data: eventRows(r.id, me(req), r.version, [{ kind: 'SYSTEM', body: `Edited ${item.kind === 'LINK' ? 'link' : 'file'} "${(data.title || item.title).slice(0, 80)}"` }]) }),
+  ]);
+  rlog(req, r, 'review.item_edited', `Edited ${item.kind === 'LINK' ? 'a link' : 'a file'}`, { itemId: item.id, changed: Object.keys(data), previous: { title: item.title, url: item.url, productName: item.productName } });
+  res.json(await loadReview(r.id, viewerOf(req)));
+});
+
+// Remove one link or file (the requester or an admin). The current version always keeps at least one item.
+router.delete('/reviews/:id/items/:itemId', async (req, res) => {
+  const r = await mustLoad(req, req.params.id);
+  if (!(r.requesterId === me(req) || isAdmin(req))) throw new AppError('Only the person who asked for this review can remove its files and links.', 403, 'REVIEW_REQUESTER_ONLY');
+  if (r.status === 'CANCELLED') throw new AppError('This review was withdrawn.', 409);
+  const item = await prisma.productReviewItem.findFirst({ where: { id: req.params.itemId, reviewId: r.id } });
+  if (!item) throw new AppError('Item not found', 404);
+  if (item.version === r.version && (await prisma.productReviewItem.count({ where: { reviewId: r.id, version: r.version } })) <= 1) throw new AppError('A review needs at least one link or file. Add another one first.', 409, 'REVIEW_LAST_ITEM');
+  await prisma.$transaction([
+    prisma.productReviewItem.delete({ where: { id: item.id } }),
+    prisma.productReviewComment.createMany({ data: eventRows(r.id, me(req), r.version, [{ kind: 'SYSTEM', body: `Removed ${item.kind === 'LINK' ? 'link' : 'file'} "${item.title.slice(0, 80)}"` }]) }),
+  ]);
+  if (item.storageKey) await discard(storagePath(item.storageKey, 'reviews'));
+  rlog(req, r, 'review.item_removed', `Removed ${item.kind === 'LINK' ? 'a link' : 'a file'}`, { itemId: item.id, title: item.title, url: item.url });
+  res.json(await loadReview(r.id, viewerOf(req)));
+});
+
 // A reviewer's decision. Changing your mind is allowed until a new version resets everything.
 router.post('/reviews/:id/decision', async (req, res) => {
   const r = await mustLoad(req, req.params.id);
@@ -231,28 +280,48 @@ router.post('/reviews/:id/decision', async (req, res) => {
   res.json(full);
 });
 
-router.post('/reviews/:id/comments', async (req, res) => {
-  const r = await mustLoad(req, req.params.id);
-  const body = cleanText(req.body.body, 4000);
-  if (!body) throw new AppError('Write a comment first.', 400);
-  if (r.status === 'CANCELLED') throw new AppError('This review was withdrawn.', 409);
-  // Reply: the parent must be a comment/decision of THIS review (never a system row). Very deep threads attach one level up.
-  let parent = null; let parentId = null;
-  const wanted = cleanText(req.body.parentId, 60);
-  if (wanted) {
-    const all = await prisma.productReviewComment.findMany({ where: { reviewId: r.id }, select: { id: true, parentId: true, kind: true, authorId: true } });
-    parent = all.find((c) => c.id === wanted);
-    if (!parent || !REPLYABLE_KINDS.includes(parent.kind)) throw new AppError('You can only reply to a comment on this review.', 400, 'REVIEW_BAD_PARENT');
-    parentId = replyTarget(parent, new Map(all.map((c) => [c.id, c])));
-  }
-  await prisma.productReviewComment.create({ data: { reviewId: r.id, authorId: me(req), kind: 'COMMENT', body, version: r.version, parentId } });
-  const full = await loadReview(r.id, viewerOf(req));
-  rlog(req, r, parent ? 'review.replied' : 'review.commented', parent ? 'Replied on the review' : 'Commented on the review', { version: r.version, parentId });
-  const name = req.currentUser.name || req.currentUser.email;
-  const others = [r.requesterId, ...r.reviewers.map((x) => x.userId), r.responsibleId].filter((id) => id && id !== parent?.authorId);
-  pingReview({ userIds: others, actorId: me(req), review: full, kind: 'comment', title: `${name} ${parent ? 'replied' : 'commented'} on: ${r.title}`, body: body.slice(0, 200) });
-  if (parent) pingReview({ userIds: [parent.authorId], actorId: me(req), review: full, kind: 'comment', title: `${name} replied to your comment on: ${r.title}`, body: body.slice(0, 200) });
-  res.status(201).json(full);
+router.post('/reviews/:id/comments', withFiles, async (req, res) => {
+  const uploaded = req.files || [];
+  try {
+    const r = await mustLoad(req, req.params.id);
+    const body = cleanText(req.body.body, 4000);
+    const links = normalizeLinks(req.body.links);
+    if (!body && !links.length && !uploaded.length) throw new AppError('Write a comment or attach something first.', 400);
+    if (r.status === 'CANCELLED') throw new AppError('This review was withdrawn.', 409);
+    // Reply: the parent must be a comment/decision of THIS review (never a system row). Very deep threads attach one level up.
+    let parent = null; let parentId = null;
+    const wanted = cleanText(req.body.parentId, 60);
+    if (wanted) {
+      const all = await prisma.productReviewComment.findMany({ where: { reviewId: r.id }, select: { id: true, parentId: true, kind: true, authorId: true } });
+      parent = all.find((c) => c.id === wanted);
+      if (!parent || !REPLYABLE_KINDS.includes(parent.kind)) throw new AppError('You can only reply to a comment on this review.', 400, 'REVIEW_BAD_PARENT');
+      parentId = replyTarget(parent, new Map(all.map((c) => [c.id, c])));
+    }
+    const attachments = [
+      ...links.map((l) => ({ kind: 'LINK', title: l.title, url: l.url })),
+      ...uploaded.map((f) => ({ kind: 'FILE', title: path.basename(f.originalname).slice(0, 200), originalName: path.basename(f.originalname).slice(0, 255), storageKey: f.filename, mimeType: f.mimetype, size: f.size })),
+    ];
+    await prisma.productReviewComment.create({ data: { reviewId: r.id, authorId: me(req), kind: 'COMMENT', body, version: r.version, parentId, ...(attachments.length ? { attachments: { create: attachments } } : {}) } });
+    const full = await loadReview(r.id, viewerOf(req));
+    rlog(req, r, parent ? 'review.replied' : 'review.commented', parent ? 'Replied on the review' : 'Commented on the review', { version: r.version, parentId, attachments: attachments.length });
+    const name = req.currentUser.name || req.currentUser.email;
+    const preview = body ? body.slice(0, 200) : `Shared ${attachments.length} attachment${attachments.length > 1 ? 's' : ''}`;
+    const others = [r.requesterId, ...r.reviewers.map((x) => x.userId), r.responsibleId].filter((id) => id && id !== parent?.authorId);
+    pingReview({ userIds: others, actorId: me(req), review: full, kind: 'comment', title: `${name} ${parent ? 'replied' : 'commented'} on: ${r.title}`, body: preview });
+    if (parent) pingReview({ userIds: [parent.authorId], actorId: me(req), review: full, kind: 'comment', title: `${name} replied to your comment on: ${r.title}`, body: preview });
+    res.status(201).json(full);
+  } catch (e) { await discardAll(uploaded); throw e; }
+});
+
+// Open or download a file attached to a conversation message.
+router.get('/reviews/:id/comments/:commentId/attachments/:attId/file', async (req, res) => {
+  await mustLoad(req, req.params.id);
+  const att = await prisma.productReviewCommentAttachment.findFirst({ where: { id: req.params.attId, commentId: req.params.commentId, kind: 'FILE', comment: { reviewId: req.params.id } } });
+  if (!att?.storageKey) throw new AppError('File not found', 404);
+  const file = storagePath(att.storageKey, 'reviews');
+  if (!fs.existsSync(file)) throw new AppError('File not found', 404);
+  if (req.query.inline && /^(image\/|application\/pdf)/.test(att.mimeType || '')) { res.type(att.mimeType); return res.sendFile(file); }
+  res.download(file, att.originalName || att.title);
 });
 
 // Toggle an emoji reaction on a comment, reply or decision (adds it, or removes it if you already reacted). Same emoji set as chat.

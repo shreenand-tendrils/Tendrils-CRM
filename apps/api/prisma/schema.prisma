@@ -801,11 +801,27 @@ model ProductReviewComment {
   parentId String? // the comment this one replies to (threads); null = top level
   editedAt DateTime? // set when the author edits their comment; the previous text is kept in the activity log
   reactions ProductReviewCommentReaction[]
+  attachments ProductReviewCommentAttachment[]
   review ProductReview @relation(fields:[reviewId], references:[id], onDelete:Cascade)
   author User @relation(fields:[authorId], references:[id], onDelete:Cascade)
   createdAt DateTime @default(now())
   @@index([reviewId, createdAt])
   @@index([reviewId, parentId])
+}
+// A link, screenshot or file attached to one conversation message (separate from the review's own items).
+model ProductReviewCommentAttachment {
+  id String @id @default(cuid())
+  commentId String
+  kind String // LINK | FILE
+  title String
+  url String?
+  originalName String?
+  storageKey String? @unique
+  mimeType String?
+  size Int?
+  comment ProductReviewComment @relation(fields:[commentId], references:[id], onDelete:Cascade)
+  createdAt DateTime @default(now())
+  @@index([commentId])
 }
 // An emoji reaction on a review comment (one row per person + emoji; toggling removes it). Same idea as ChatReaction.
 model ProductReviewCommentReaction {

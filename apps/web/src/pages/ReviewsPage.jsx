@@ -3,7 +3,7 @@ import { useLocation, useNavigate } from "react-router-dom";
 import {
   Plus, Link2, FileText, FileSpreadsheet, Image as ImageIcon, ExternalLink, Download, Eye, Check, MessageSquareWarning, Send, Bell,
   Undo2, RotateCcw, Upload, X, Search, Clock, Users, ChevronDown, ChevronRight, Paperclip, CheckCircle2, CircleDashed, History,
-  UserCheck, Share2, Package, Ticket as TicketIcon, MessageSquare, Pencil, SmilePlus, Building2, Mail, Info,
+  UserCheck, Share2, Package, Ticket as TicketIcon, MessageSquare, Pencil, SmilePlus, Building2, Mail, Info, Trash2,
 } from "lucide-react";
 import { api } from "../api";
 import { can } from "../lib/rbac";
@@ -48,15 +48,25 @@ const clientDraft = (r, current) => {
   return [`Product review approved: ${r.title} (v${r.version})`, ...(r.products?.length ? [`Products: ${r.products.join(", ")}`] : []), ...(links.length ? ["", "Links:", ...links.map((l) => `${l.title && l.title !== l.url ? l.title + ": " : ""}${l.url}`)] : [])].join("\n");
 };
 
-async function openItemFile(reviewId, item, { download = false } = {}) {
-  const tab = !download && /^(image\/|application\/pdf)/.test(item.mimeType || "") ? window.open("", "_blank") : null;
+async function openBlob(path, { mimeType, name, download = false } = {}) {
+  const tab = !download && /^(image\/|application\/pdf)/.test(mimeType || "") ? window.open("", "_blank") : null;
   try {
-    const r = await api.get(`/reviews/${reviewId}/items/${item.id}/file`, { responseType: "blob" });
+    const r = await api.get(path, { responseType: "blob" });
     const url = URL.createObjectURL(r.data);
-    if (tab) { tab.location.href = url; } else { const a = document.createElement("a"); a.href = url; a.download = item.originalName || item.title; document.body.appendChild(a); a.click(); a.remove(); }
+    if (tab) { tab.location.href = url; } else { const a = document.createElement("a"); a.href = url; a.download = name; document.body.appendChild(a); a.click(); a.remove(); }
     setTimeout(() => URL.revokeObjectURL(url), 60000);
   } catch (e) { tab?.close(); throw e; }
 }
+const openItemFile = (reviewId, item, o = {}) => openBlob(`/reviews/${reviewId}/items/${item.id}/file`, { mimeType: item.mimeType, name: item.originalName || item.title, ...o });
+const openAttFile = (reviewId, commentId, att, o = {}) => openBlob(`/reviews/${reviewId}/comments/${commentId}/attachments/${att.id}/file`, { mimeType: att.mimeType, name: att.originalName || att.title, ...o });
+// A pasted screenshot arrives as "image.png": give it a readable, unique name.
+const nameShot = (f) => (/^image\.(png|jpe?g|gif|webp|bmp)$/i.test(f.name || "") ? new File([f], `screenshot-${new Date().toISOString().replace(/\D/g, "").slice(0, 14)}-${Math.random().toString(36).slice(2, 5)}.${(f.type.split("/")[1] || "png").replace("jpeg", "jpg")}`, { type: f.type }) : f);
+const parseLinks = (text) => {
+  const t = String(text || "").trim();
+  const found = t.split(/[\s,]+/).filter((x) => /^(https?:\/\/|www\.)\S+/i.test(x));
+  if (found.length) return found.map((url) => ({ url, title: "" }));
+  return /^\S+\.\S+$/.test(t) ? [{ url: t, title: "" }] : [];
+};
 
 /* ---------- adding links + files (used by the new-review window and the "add / new version" box) ---------- */
 function Collector({ links, setLinks, files, setFiles, fileProducts = [], setFileProducts, notify, compact = false }) {
@@ -73,7 +83,7 @@ function Collector({ links, setLinks, files, setFiles, fileProducts = [], setFil
   };
   const addFiles = (list) => {
     const next = [];
-    for (const f of Array.from(list || [])) { const bad = checkUploadSize(f); if (bad) notify?.(bad, "error"); else next.push(f); }
+    for (const f of Array.from(list || [])) { const bad = checkUploadSize(f); if (bad) notify?.(bad, "error"); else next.push(nameShot(f)); }
     if (next.length) { setFiles((cur) => [...cur, ...next].slice(0, 12)); setFileProducts?.((cur) => [...cur, ...next.map(() => "")].slice(0, 12)); }
   };
   const commit = (silent = false) => {
@@ -86,7 +96,7 @@ function Collector({ links, setLinks, files, setFiles, fileProducts = [], setFil
     setDraft("");
   };
   return (
-    <div className={"rv-collect" + (compact ? " compact" : "")}>
+    <div className={"rv-collect" + (compact ? " compact" : "")} onPaste={(e) => { const fl = e.clipboardData?.files; if (fl?.length && !e.clipboardData.getData("text/plain")) { e.preventDefault(); addFiles(fl); } }}>
       <div className="rv-linkbox">
         <Link2 size={17} />
         <input value={draft} placeholder="Paste a link (Figma, Drive, Sheet, site…) and press Enter" aria-label="Add a link"
@@ -99,9 +109,8 @@ function Collector({ links, setLinks, files, setFiles, fileProducts = [], setFil
       <div className={"rv-drop" + (over ? " over" : "")} role="button" tabIndex={0}
         onClick={() => input.current?.click()} onKeyDown={(e) => (e.key === "Enter" || e.key === " ") && input.current?.click()}
         onDragOver={(e) => { e.preventDefault(); setOver(true); }} onDragLeave={() => setOver(false)}
-        onDrop={(e) => { e.preventDefault(); setOver(false); addFiles(e.dataTransfer.files); }}
-        onPaste={(e) => addFiles(e.clipboardData.files)}>
-        <Upload size={18} /> <span><b>Drop files here</b> or click to browse · screenshots, Excel, PDF, decks · up to 15 MB each</span>
+        onDrop={(e) => { e.preventDefault(); setOver(false); addFiles(e.dataTransfer.files); }}>
+        <Upload size={18} /> <span><b>Drop files here</b>, click to browse, or paste a screenshot (Ctrl+V) · Excel, PDF, decks · up to 15 MB each</span>
         <input ref={input} type="file" multiple hidden accept={ACCEPT} onChange={(e) => { addFiles(e.target.files); e.target.value = ""; }} />
       </div>
       {(links.length > 0 || files.length > 0) && (
@@ -300,16 +309,48 @@ function NewReviewWindow({ me, onClose, onCreated, notify }) {
 }
 
 /* ---------- one review ---------- */
-function ItemCard({ reviewId, item, notify }) {
+function ItemCard({ reviewId, item, notify, canEdit = false, onEdit, onRemove }) {
+  const [editing, setEditing] = useState(false);
+  const [title, setTitle] = useState(item.title);
+  const [url, setUrl] = useState(item.url || "");
+  const [product, setProduct] = useState(item.productName || "");
+  const [saving, setSaving] = useState(false);
   const run = (opts) => openItemFile(reviewId, item, opts).catch((e) => notify?.(err(e, "Could not open the file"), "error"));
+  const startEdit = () => { setTitle(item.title); setUrl(item.url || ""); setProduct(item.productName || ""); setEditing(true); };
+  const save = async (e) => {
+    e.preventDefault();
+    setSaving(true);
+    const ok = await onEdit(item, { title: title.trim(), ...(item.kind === "LINK" ? { url: url.trim() } : {}), product: product.trim() });
+    setSaving(false);
+    if (ok) setEditing(false);
+  };
+  const tools = canEdit && (
+    <span className="rv-item-tools">
+      <button type="button" className="rv-icon-btn" aria-label={`Edit ${item.title}`} title="Edit" onClick={startEdit}><Pencil size={14} /></button>
+      <button type="button" className="rv-icon-btn danger" aria-label={`Remove ${item.title}`} title="Remove" onClick={() => onRemove(item)}><Trash2 size={14} /></button>
+    </span>
+  );
+  if (editing) {
+    return (
+      <form className="rv-item rv-item-edit" onSubmit={save}>
+        <label><span>Name</span><input value={title} onChange={(e) => setTitle(e.target.value)} maxLength={200} required autoFocus /></label>
+        {item.kind === "LINK" && <label><span>Link</span><input value={url} onChange={(e) => setUrl(e.target.value)} required /></label>}
+        <label><span>Product <i>(optional)</i></span><input value={product} onChange={(e) => setProduct(e.target.value)} maxLength={120} /></label>
+        <div className="rv-add-foot"><button type="button" className="secondary sm" onClick={() => setEditing(false)}>Cancel</button><button className="primary sm" disabled={saving || !title.trim() || (item.kind === "LINK" && !url.trim())}>{saving ? "Saving…" : "Save"}</button></div>
+      </form>
+    );
+  }
   if (item.kind === "LINK") {
     return (
-      <a className="rv-item link" href={item.url} target="_blank" rel="noopener noreferrer">
-        <span className="rv-ico"><Link2 size={18} /></span>
-        <span className="rv-item-main"><b>{item.title}</b><small>{hostOf(item.url)}</small></span>
-        <span className="rv-tag">Link</span>
-        <ExternalLink size={16} className="rv-go" />
-      </a>
+      <div className="rv-item link">
+        <a className="rv-item-link" href={item.url} target="_blank" rel="noopener noreferrer">
+          <span className="rv-ico"><Link2 size={18} /></span>
+          <span className="rv-item-main"><b>{item.title}</b><small>{hostOf(item.url)}</small></span>
+          <span className="rv-tag">Link</span>
+          <ExternalLink size={16} className="rv-go" />
+        </a>
+        {tools}
+      </div>
     );
   }
   const Icon = fileIcon(item);
@@ -322,14 +363,135 @@ function ItemCard({ reviewId, item, notify }) {
       <span className="rv-item-actions">
         {previewable && <button type="button" className="btn-soft sm" onClick={() => run({})}><Eye size={14} /> Open</button>}
         <button type="button" className="btn-soft sm" onClick={() => run({ download: true })}><Download size={14} /> Download</button>
+        {tools}
       </span>
+    </div>
+  );
+}
+
+/* ---------- conversation: attach screenshots, files, Excel and links to a message ---------- */
+function Composer({ value, setValue, onSend, busy, notify, placeholder, rows = 2, autoFocus = false, onCancel, reply = false }) {
+  const [files, setFiles] = useState([]);
+  const [links, setLinks] = useState([]);
+  const [linkOpen, setLinkOpen] = useState(false);
+  const [draft, setDraft] = useState("");
+  const [over, setOver] = useState(false);
+  const input = useRef(null);
+  const previews = useMemo(() => files.map((f) => (/^image\//.test(f.type) ? URL.createObjectURL(f) : null)), [files]);
+  useEffect(() => () => previews.forEach((u) => u && URL.revokeObjectURL(u)), [previews]);
+  const addFiles = (list) => {
+    const next = [];
+    for (const f of Array.from(list || [])) { const bad = checkUploadSize(f); if (bad) notify?.(bad, "error"); else next.push(nameShot(f)); }
+    if (next.length) setFiles((cur) => [...cur, ...next].slice(0, 12));
+  };
+  const mergeLinks = (cur, add) => [...cur, ...add.filter((l) => !cur.some((c) => c.url === l.url))].slice(0, 20);
+  const commitLink = () => {
+    const t = draft.trim();
+    if (!t) return links;
+    const found = parseLinks(t);
+    if (!found.length) { notify?.("That does not look like a link", "error"); return null; }
+    const next = mergeLinks(links, found);
+    setLinks(next); setDraft("");
+    return next;
+  };
+  const empty = !value.trim() && !files.length && !links.length && !draft.trim();
+  const submit = async (e) => {
+    e?.preventDefault();
+    if (busy || empty) return;
+    const finalLinks = commitLink();
+    if (finalLinks === null) return;
+    const ok = await onSend(value.trim(), finalLinks, files);
+    if (ok) { setValue(""); setFiles([]); setLinks([]); setDraft(""); setLinkOpen(false); }
+  };
+  return (
+    <form className={"rv-comment rv-composer" + (reply ? " reply" : "") + (over ? " over" : "")} onSubmit={submit}
+      onDragOver={(e) => { if (e.dataTransfer?.types?.includes("Files")) { e.preventDefault(); setOver(true); } }} onDragLeave={() => setOver(false)}
+      onDrop={(e) => { if (e.dataTransfer?.files?.length) { e.preventDefault(); setOver(false); addFiles(e.dataTransfer.files); } }}>
+      {(files.length > 0 || links.length > 0) && (
+        <ul className="rv-pending">
+          {files.map((f, i) => (
+            <li key={"f" + i} className={previews[i] ? "img" : ""}>
+              {previews[i] ? <img src={previews[i]} alt="" /> : <Paperclip size={15} />}
+              <span className="rv-pend-name" title={f.name}>{f.name}</span><small>{fmtSize(f.size)}</small>
+              <button type="button" aria-label={`Remove ${f.name}`} onClick={() => setFiles((c) => c.filter((_, j) => j !== i))}><X size={14} /></button>
+            </li>
+          ))}
+          {links.map((l, i) => (
+            <li key={"l" + i}><Link2 size={15} /><span className="rv-pend-name" title={l.url}>{hostOf(l.url)}</span>
+              <button type="button" aria-label={`Remove ${l.url}`} onClick={() => setLinks((c) => c.filter((_, j) => j !== i))}><X size={14} /></button></li>
+          ))}
+        </ul>
+      )}
+      {linkOpen && (
+        <div className="rv-pend-link">
+          <Link2 size={15} />
+          <input autoFocus value={draft} placeholder="Paste a link and press Enter" aria-label="Add a link to this message" onChange={(e) => setDraft(e.target.value)}
+            onKeyDown={(e) => { if (e.key === "Enter") { e.preventDefault(); commitLink(); } }} />
+          <button type="button" className="btn-soft sm" onClick={commitLink} disabled={!draft.trim()}>Add</button>
+        </div>
+      )}
+      <div className="rv-comp-row">
+        <textarea rows={rows} autoFocus={autoFocus} value={value} onChange={(e) => setValue(e.target.value)} placeholder={placeholder} maxLength={4000} aria-label={reply ? "Reply" : "Comment"}
+          onKeyDown={(e) => { if (e.key === "Enter" && (e.ctrlKey || e.metaKey)) { e.preventDefault(); submit(e); } }}
+          onPaste={(e) => { const fl = e.clipboardData?.files; if (fl?.length && !e.clipboardData.getData("text/plain")) { e.preventDefault(); addFiles(fl); } }} />
+        <div className="rv-comp-tools">
+          <button type="button" className="rv-tool" onClick={() => input.current?.click()} aria-label="Attach files, screenshots or Excel" title="Attach files, screenshots, Excel"><Paperclip size={17} /></button>
+          <button type="button" className={"rv-tool" + (linkOpen ? " on" : "")} onClick={() => setLinkOpen((v) => !v)} aria-label="Add a link" aria-pressed={linkOpen} title="Add a link"><Link2 size={17} /></button>
+          {onCancel && <button type="button" className="secondary sm" onClick={onCancel}>Cancel</button>}
+          <button className="primary" disabled={busy || empty} aria-label={reply ? "Send reply" : "Send comment"}><Send size={16} /></button>
+        </div>
+      </div>
+      <input ref={input} type="file" multiple hidden accept={ACCEPT} onChange={(e) => { addFiles(e.target.files); e.target.value = ""; }} />
+      {over && <div className="rv-comp-drop"><Upload size={18} /> Drop to attach</div>}
+    </form>
+  );
+}
+
+function AttachThumb({ reviewId, commentId, a, notify }) {
+  const [src, setSrc] = useState(null);
+  useEffect(() => {
+    let url; let dead = false;
+    api.get(`/reviews/${reviewId}/comments/${commentId}/attachments/${a.id}/file`, { responseType: "blob" }).then((r) => { if (!dead) { url = URL.createObjectURL(r.data); setSrc(url); } }).catch(() => {});
+    return () => { dead = true; if (url) URL.revokeObjectURL(url); };
+  }, [reviewId, commentId, a.id]);
+  return (
+    <button type="button" className="rv-att-img" title={a.title} aria-label={`Open ${a.title}`} onClick={() => openAttFile(reviewId, commentId, a).catch((e) => notify?.(err(e, "Could not open the file"), "error"))}>
+      {src ? <img src={src} alt={a.title} /> : <span className="rv-att-load"><ImageIcon size={20} /></span>}
+    </button>
+  );
+}
+
+function AttachmentList({ reviewId, commentId, list, notify }) {
+  const imgs = list.filter((a) => a.kind === "FILE" && /^image\//.test(a.mimeType || ""));
+  const rest = list.filter((a) => !imgs.includes(a));
+  const run = (a, o) => openAttFile(reviewId, commentId, a, o).catch((e) => notify?.(err(e, "Could not open the file"), "error"));
+  return (
+    <div className="rv-atts">
+      {imgs.length > 0 && <div className="rv-att-imgs">{imgs.map((a) => <AttachThumb key={a.id} reviewId={reviewId} commentId={commentId} a={a} notify={notify} />)}</div>}
+      {rest.length > 0 && (
+        <ul className="rv-att-list">
+          {rest.map((a) => {
+            if (a.kind === "LINK") return <li key={a.id}><a className="rv-att" href={a.url} target="_blank" rel="noopener noreferrer"><span className="rv-ico"><Link2 size={15} /></span><span className="rv-att-main"><b>{a.title}</b><small>{hostOf(a.url)}</small></span><ExternalLink size={14} className="rv-go" /></a></li>;
+            const Icon = fileIcon(a);
+            const previewable = /^(image\/|application\/pdf)/.test(a.mimeType || "");
+            return (
+              <li key={a.id}><span className="rv-att">
+                <span className={"rv-ico file " + (Icon === FileSpreadsheet ? "sheet" : "doc")}><Icon size={15} /></span>
+                <span className="rv-att-main"><b>{a.title}</b><small>{fmtSize(a.size)}</small></span>
+                {previewable && <button type="button" className="rv-icon-btn" aria-label={`Open ${a.title}`} title="Open" onClick={() => run(a, {})}><Eye size={15} /></button>}
+                <button type="button" className="rv-icon-btn" aria-label={`Download ${a.title}`} title="Download" onClick={() => run(a, { download: true })}><Download size={15} /></button>
+              </span></li>
+            );
+          })}
+        </ul>
+      )}
     </div>
   );
 }
 
 /* One comment in a Reddit-style thread: avatar + clickable thread line (collapse), reply, edit (author only), nested replies. */
 function CommentNode({ c, kids, depth, ctx }) {
-  const { me, busy, locked, send, save, react, nameFor } = ctx;
+  const { me, busy, locked, send, save, react, nameFor, reviewId, notify } = ctx;
   const [collapsed, setCollapsed] = useState(false);
   const [picker, setPicker] = useState(false);
   const pickRef = useRef(null);
@@ -366,6 +528,7 @@ function CommentNode({ c, kids, depth, ctx }) {
           {mode === "edit"
             ? null
             : c.body && <p className="rv-log-body">{c.body}</p>}
+          {mode !== "edit" && c.attachments?.length > 0 && <AttachmentList reviewId={reviewId} commentId={c.id} list={c.attachments} notify={notify} />}
           {reacts.length > 0 && (
             <div className="rv-reacts">
               {reacts.map((g) => { const on = g.userIds.includes(myId); const who = g.userIds.map((u) => (u === myId ? "You" : nameFor(u))).join(", "); return (
@@ -373,7 +536,10 @@ function CommentNode({ c, kids, depth, ctx }) {
               {!locked && <button type="button" className="rv-react add" onMouseDown={(e) => e.stopPropagation()} onClick={() => setPicker((v) => !v)} aria-label="Add reaction"><SmilePlus size={14} /></button>}
             </div>
           )}
-          {mode ? (
+          {mode === "reply" ? (
+            <Composer reply autoFocus value={text} setValue={setText} busy={busy} notify={notify} placeholder={`Reply to ${mine ? "yourself" : nameOf(c.author)}…`} onCancel={() => setMode(null)}
+              onSend={(body, l, f) => send(c.id, body, l, f).then((ok) => { if (ok) setMode(null); return ok; })} />
+          ) : mode ? (
             <form className="rv-reply-form" onSubmit={submit}>
               <textarea autoFocus rows={2} value={text} maxLength={4000} onChange={(e) => setText(e.target.value)} placeholder={mode === "edit" ? "Edit your comment" : `Reply to ${mine ? "yourself" : nameOf(c.author)}…`} aria-label={mode === "edit" ? "Edit comment" : "Reply"} />
               <div className="rv-reply-foot"><button type="button" className="secondary sm" onClick={() => setMode(null)}>Cancel</button><button className="primary sm" disabled={busy || !text.trim() || (mode === "edit" && text.trim() === c.body)}>{mode === "edit" ? "Save" : "Reply"}</button></div>
@@ -397,9 +563,9 @@ function CommentNode({ c, kids, depth, ctx }) {
 }
 
 /* Items of one version, grouped by product when any item names one (otherwise the same flat list as before). */
-function ItemGroups({ reviewId, items, notify }) {
+function ItemGroups({ reviewId, items, notify, edit }) {
   const named = [...new Set(items.filter((i) => i.productName).map((i) => i.productName))];
-  const flat = (list) => <div className="rv-items">{list.map((i) => <ItemCard key={i.id} reviewId={reviewId} item={i} notify={notify} />)}</div>;
+  const flat = (list) => <div className="rv-items">{list.map((i) => <ItemCard key={i.id} reviewId={reviewId} item={i} notify={notify} {...(edit || {})} />)}</div>;
   if (!named.length) return flat(items);
   const groups = [...named.map((n) => [n, items.filter((i) => i.productName === n)]), ...(items.some((i) => !i.productName) ? [["Other items", items.filter((i) => !i.productName)]] : [])];
   return <div className="rv-groups">{groups.map(([n, list]) => <div key={n} className="rv-group"><h4><Package size={14} /> {n} <small>{list.length} item{list.length === 1 ? "" : "s"}</small></h4>{flat(list)}</div>)}</div>;
@@ -449,6 +615,9 @@ function ReviewDetail({ id, me, notify, onChanged }) {
   const olderVersions = [...new Set(older.map((i) => i.version))].sort((a, b) => b - a);
   const canReview = r.isReviewer && r.status !== "CANCELLED";
   const pending = r.counts.pending;
+  const canEditItems = (r.isRequester || isAdminUser) && r.status !== "CANCELLED";
+  const editApi = { canEdit: canEditItems, onEdit: (item, patch) => act(() => api.patch(`/reviews/${r.id}/items/${item.id}`, patch), "Updated"), onRemove: (item) => window.confirm(`Remove "${item.title}" from this review?`) && act(() => api.delete(`/reviews/${r.id}/items/${item.id}`), "Removed") };
+  const openAdd = (asNew) => { if (adding && asVersion === asNew) setAdding(false); else { setAsVersion(asNew); setAdding(true); } };
 
   const decide = (decision) => act(() => api.post(`/reviews/${r.id}/decision`, { decision, note }), decision === "APPROVED" ? "Approved" : "Changes sent to the requester").then((ok) => ok && setNote(""));
   const kids = new Map(); const tops = [];
@@ -462,8 +631,7 @@ function ReviewDetail({ id, me, notify, onChanged }) {
     try { const { data } = await api.put(`/reviews/${r.id}/comments/${cid}/reaction`, { emoji }); apply(() => data.reactions); }
     catch (e) { apply((l) => toggleReaction(l, emoji, uid)); notify?.(err(e, "Could not save your reaction"), "error"); }
   };
-  const threadCtx = { me, busy, react, nameFor: (u) => nameMap.get(u) || "Someone", locked: r.status === "CANCELLED", send: (parentId, body) => act(() => api.post(`/reviews/${r.id}/comments`, { body, parentId })), save: (cid, body) => act(() => api.patch(`/reviews/${r.id}/comments/${cid}`, { body }), "Comment updated") };
-  const sendComment = (e) => { e.preventDefault(); if (!comment.trim()) return; act(() => api.post(`/reviews/${r.id}/comments`, { body: comment.trim() })).then((ok) => ok && setComment("")); };
+  const threadCtx = { me, busy, react, nameFor: (u) => nameMap.get(u) || "Someone", locked: r.status === "CANCELLED", reviewId: r.id, notify, send: (parentId, body, links = [], files = []) => act(() => api.post(`/reviews/${r.id}/comments`, links.length || files.length ? toForm({ body, parentId }, links, files) : { body, parentId })), save: (cid, body) => act(() => api.patch(`/reviews/${r.id}/comments/${cid}`, { body }), "Comment updated") };
   const addItems = () => act(() => api.post(`/reviews/${r.id}/items`, toForm({ newVersion: String(asVersion), note: versionNote.trim() }, links, files, fileProducts)), asVersion ? "New version sent. Reviewers were notified." : "Added").then((ok) => { if (ok) { setAdding(false); setLinks([]); setFiles([]); setFileProducts([]); setVersionNote(""); } });
   const loadPeople = () => { if (!people) api.get("/reviews/people").then((x) => setPeople(x.data)).catch(() => notify?.("Could not load teams and people", "error")); };
   const openAssign = () => { loadPeople(); setTeamSel(r.ownerTeamIds || []); setRespSel(r.responsibleId || ""); setAssignOpen((v) => !v); };
@@ -498,6 +666,69 @@ function ReviewDetail({ id, me, notify, onChanged }) {
         )}
       </header>
 
+      <div className="rv-dash">
+        <div className="rv-dash-main">
+        <div className="rv-pane-tabs" role="tablist">
+          <button role="tab" aria-selected={view === "items"} className={view === "items" ? "on" : ""} onClick={() => setView("items")}><Paperclip size={14} /> Files &amp; links <i>{current.length}</i></button>
+          <button role="tab" aria-selected={view === "chat"} className={view === "chat" ? "on" : ""} onClick={() => setView("chat")}><MessageSquare size={14} /> Conversation <i>{r.comments.filter((c) => !SYS_KINDS.has(c.kind)).length}</i></button>
+          <button role="tab" aria-selected={view === "history"} className={view === "history" ? "on" : ""} onClick={() => setView("history")}><History size={14} /> History</button>
+        </div>
+          <div className={"rv-tabpane" + (view === "chat" ? " chat" : "")}>
+            {view === "items" ? (
+      <section className="rv-sec flat">
+        <div className="rv-sec-head"><h3>What to review <small>version {r.version}</small></h3>
+          {r.isRequester && r.status !== "CANCELLED" && <span className="rv-head-btns"><button type="button" className="btn-soft sm" onClick={() => openAdd(false)}><Plus size={14} /> Add more</button><button type="button" className="btn-soft sm" onClick={() => openAdd(true)}><Upload size={14} /> New version</button></span>}</div>
+        <ItemGroups reviewId={r.id} items={current} notify={notify} edit={editApi} />{!current.length && <div className="rv-none"><Paperclip size={18} /> Nothing attached to this version.</div>}
+        {adding && (
+          <div className="rv-add">
+            <Collector links={links} setLinks={setLinks} files={files} setFiles={setFiles} fileProducts={fileProducts} setFileProducts={setFileProducts} notify={notify} compact />
+            <label className="rv-check"><input type="checkbox" checked={asVersion} onChange={(e) => setAsVersion(e.target.checked)} /> <span><b>This is a new version</b> · resets every reviewer's decision and notifies them</span></label>
+            {asVersion && <input className="rv-vnote" value={versionNote} onChange={(e) => setVersionNote(e.target.value)} placeholder="What changed? (shown to reviewers)" maxLength={1000} />}
+            <div className="rv-add-foot"><button className="secondary" onClick={() => setAdding(false)}>Cancel</button><button className="primary" disabled={busy || (!links.length && !files.length)} onClick={addItems}><Send size={15} /> {asVersion ? `Send v${r.version + 1}` : "Add"}</button></div>
+          </div>
+        )}
+        {older.length > 0 && (
+          <div className="rv-old">
+            <button type="button" className="rv-old-toggle" onClick={() => setShowOld((v) => !v)}>{showOld ? <ChevronDown size={15} /> : <ChevronRight size={15} />} Earlier versions ({olderVersions.map((v) => "v" + v).join(", ")})</button>
+            {showOld && olderVersions.map((v) => (<div key={v} className="rv-old-group"><h4>Version {v}</h4><ItemGroups reviewId={r.id} items={older.filter((i) => i.version === v)} notify={notify} edit={editApi} /></div>))}
+          </div>
+        )}
+      </section>
+
+            ) : (
+              <>
+        {view === "history" ? (
+          <ol className="rv-hist">
+            {r.comments.map((c) => {
+              const who = c.author.id === me?.user?.id ? "You" : nameOf(c.author);
+              const text = c.kind === "APPROVED" ? "approved" : c.kind === "CHANGES" ? "asked for changes" : c.kind === "VERSION" ? `uploaded version ${c.version}${c.body && !/^Uploaded version/.test(c.body) ? `: ${c.body}` : ""}` : c.kind === "COMMENT" ? `commented: “${c.body.length > 90 ? c.body.slice(0, 90) + "…" : c.body}”` : c.body;
+              const sysLike = SYS_KINDS.has(c.kind) && c.kind !== "SYSTEM";
+              const HIcon = HIST_ICON[c.kind] || History;
+              return (
+                <li key={c.id} className={"h-" + c.kind.toLowerCase()}>
+                  <span className="rv-h-ico"><HIcon size={15} /></span>
+                  <span className="rv-h-body">
+                    <span className="rv-h-line"><b>{sysLike ? "" : who + " "}</b>{c.kind === "COMMENT" ? (c.body ? "commented" : "shared attachments") : sysLike ? <>{text}<small> · {who}</small></> : text}{c.kind !== "SYSTEM" && c.version ? <i className="rv-v">v{c.version}</i> : null}</span>
+                    {c.kind === "COMMENT" && c.body && <span className="rv-h-quote">“{c.body.length > 90 ? c.body.slice(0, 90) + "…" : c.body}”</span>}
+                    {c.kind === "COMMENT" && c.attachments?.length > 0 && <span className="rv-h-att"><Paperclip size={12} /> {c.attachments.length} attachment{c.attachments.length === 1 ? "" : "s"}</span>}
+                  </span>
+                  <time>{fmtDateTime(c.createdAt)}</time>
+                </li>
+              );
+            })}
+          </ol>
+        ) : (<>
+        <ul className="rv-log rv-threads" ref={logRef}>
+          {tops.map((c) => <CommentNode key={c.id} c={c} kids={kids} depth={0} ctx={threadCtx} />)}
+        </ul>
+        <Composer value={comment} setValue={setComment} busy={busy} notify={notify} placeholder="Write a comment… paste a screenshot, attach files or links (Ctrl+Enter to send)" onSend={(body, l, f) => threadCtx.send(undefined, body, l, f)} />
+        </>)}
+              </>
+            )}
+          </div>
+        </div>
+        <aside className="rv-dash-side" aria-label="Details">
+      {r.description && <p className="rv-desc">{r.description}</p>}
       <section className="rv-own" aria-label="Who is involved">
         <div><small>Submitted by</small><b><Avatar name={nameOf(r.requester)} /> {r.isRequester ? "You" : nameOf(r.requester)}</b><span>{r.submitterTeam ? `${r.submitterTeam.name} team` : "No team recorded"}</span></div>
         <div><small>{r.ownerTeams?.length > 1 ? "Teams" : "Team"}</small><b><Users size={14} /> {ownerOf(r) || "Not routed to a team"}</b><span>{r.ownerTeam ? "Can see it and pick the reviewer" : r.teams?.length ? "Every member reviews" : "Individual reviewers"}</span></div>
@@ -530,72 +761,6 @@ function ReviewDetail({ id, me, notify, onChanged }) {
         </section>
       )}
 
-      <div className="rv-dash">
-        <div className="rv-dash-main">
-        <div className="rv-pane-tabs" role="tablist">
-          <button role="tab" aria-selected={view === "items"} className={view === "items" ? "on" : ""} onClick={() => setView("items")}><Paperclip size={14} /> Files &amp; links <i>{current.length}</i></button>
-          <button role="tab" aria-selected={view === "chat"} className={view === "chat" ? "on" : ""} onClick={() => setView("chat")}><MessageSquare size={14} /> Conversation <i>{r.comments.filter((c) => !SYS_KINDS.has(c.kind)).length}</i></button>
-          <button role="tab" aria-selected={view === "history"} className={view === "history" ? "on" : ""} onClick={() => setView("history")}><History size={14} /> History</button>
-        </div>
-          <div className={"rv-tabpane" + (view === "chat" ? " chat" : "")}>
-            {view === "items" ? (
-      <section className="rv-sec flat">
-        <div className="rv-sec-head"><h3>What to review <small>version {r.version}</small></h3>
-          {r.isRequester && r.status !== "CANCELLED" && <button className="btn-soft sm" onClick={() => setAdding((v) => !v)}><Plus size={14} /> Add or upload new version</button>}</div>
-        <ItemGroups reviewId={r.id} items={current} notify={notify} />{!current.length && <div className="rv-none"><Paperclip size={18} /> Nothing attached to this version.</div>}
-        {adding && (
-          <div className="rv-add">
-            <Collector links={links} setLinks={setLinks} files={files} setFiles={setFiles} fileProducts={fileProducts} setFileProducts={setFileProducts} notify={notify} compact />
-            <label className="rv-check"><input type="checkbox" checked={asVersion} onChange={(e) => setAsVersion(e.target.checked)} /> <span><b>This is a new version</b> · resets every reviewer's decision and notifies them</span></label>
-            {asVersion && <input className="rv-vnote" value={versionNote} onChange={(e) => setVersionNote(e.target.value)} placeholder="What changed? (shown to reviewers)" maxLength={1000} />}
-            <div className="rv-add-foot"><button className="secondary" onClick={() => setAdding(false)}>Cancel</button><button className="primary" disabled={busy || (!links.length && !files.length)} onClick={addItems}><Send size={15} /> {asVersion ? `Send v${r.version + 1}` : "Add"}</button></div>
-          </div>
-        )}
-        {older.length > 0 && (
-          <div className="rv-old">
-            <button type="button" className="rv-old-toggle" onClick={() => setShowOld((v) => !v)}>{showOld ? <ChevronDown size={15} /> : <ChevronRight size={15} />} Earlier versions ({olderVersions.map((v) => "v" + v).join(", ")})</button>
-            {showOld && olderVersions.map((v) => (<div key={v} className="rv-old-group"><h4>Version {v}</h4><ItemGroups reviewId={r.id} items={older.filter((i) => i.version === v)} notify={notify} /></div>))}
-          </div>
-        )}
-      </section>
-
-            ) : (
-              <>
-        {view === "history" ? (
-          <ol className="rv-hist">
-            {r.comments.map((c) => {
-              const who = c.author.id === me?.user?.id ? "You" : nameOf(c.author);
-              const text = c.kind === "APPROVED" ? "approved" : c.kind === "CHANGES" ? "asked for changes" : c.kind === "VERSION" ? `uploaded version ${c.version}${c.body && !/^Uploaded version/.test(c.body) ? `: ${c.body}` : ""}` : c.kind === "COMMENT" ? `commented: “${c.body.length > 90 ? c.body.slice(0, 90) + "…" : c.body}”` : c.body;
-              const sysLike = SYS_KINDS.has(c.kind) && c.kind !== "SYSTEM";
-              const HIcon = HIST_ICON[c.kind] || History;
-              return (
-                <li key={c.id} className={"h-" + c.kind.toLowerCase()}>
-                  <span className="rv-h-ico"><HIcon size={15} /></span>
-                  <span className="rv-h-body">
-                    <span className="rv-h-line"><b>{sysLike ? "" : who + " "}</b>{c.kind === "COMMENT" ? "commented" : sysLike ? <>{text}<small> · {who}</small></> : text}{c.kind !== "SYSTEM" && c.version ? <i className="rv-v">v{c.version}</i> : null}</span>
-                    {c.kind === "COMMENT" && <span className="rv-h-quote">“{c.body.length > 90 ? c.body.slice(0, 90) + "…" : c.body}”</span>}
-                  </span>
-                  <time>{fmtDateTime(c.createdAt)}</time>
-                </li>
-              );
-            })}
-          </ol>
-        ) : (<>
-        <ul className="rv-log rv-threads" ref={logRef}>
-          {tops.map((c) => <CommentNode key={c.id} c={c} kids={kids} depth={0} ctx={threadCtx} />)}
-        </ul>
-        <form className="rv-comment" onSubmit={sendComment}>
-          <textarea rows={2} value={comment} onChange={(e) => setComment(e.target.value)} placeholder="Write a comment… (Ctrl+Enter to send)" maxLength={4000} aria-label="Comment"
-            onKeyDown={(e) => { if (e.key === "Enter" && (e.ctrlKey || e.metaKey)) { e.preventDefault(); sendComment(e); } }} />
-          <button className="primary" disabled={busy || !comment.trim()} aria-label="Send comment"><Send size={16} /></button>
-        </form>
-        </>)}
-              </>
-            )}
-          </div>
-        </div>
-        <aside className="rv-dash-side" aria-label="Details">
-      {r.description && <p className="rv-desc">{r.description}</p>}
       <section className="rv-sec">
         <div className="rv-sec-head"><h3>Reviewers <small>{r.counts.approved} of {r.counts.total} approved</small></h3></div>
         <div className="rv-progress" aria-hidden><i className="ok" style={{ width: `${(r.counts.approved / Math.max(1, r.counts.total)) * 100}%` }} /><i className="chg" style={{ width: `${(r.counts.changes / Math.max(1, r.counts.total)) * 100}%` }} /></div>

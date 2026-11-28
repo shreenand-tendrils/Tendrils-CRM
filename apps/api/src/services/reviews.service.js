@@ -92,7 +92,7 @@ export async function loadReview(id, viewer) {
   const viewerId = v.id;
   const r = await prisma.productReview.findUnique({
     where: { id },
-    include: { ...reviewInclude, comments: { orderBy: { createdAt: 'asc' }, include: { author: userSel, reactions: { orderBy: { createdAt: 'asc' } } } } },
+    include: { ...reviewInclude, comments: { orderBy: { createdAt: 'asc' }, include: { author: userSel, reactions: { orderBy: { createdAt: 'asc' } }, attachments: { orderBy: { createdAt: 'asc' } } } } },
   });
   if (!r) return null;
   const names = await teamNames([...r.teamIds, ...ownerTeamIdsOf(r), r.submitterTeamId]);
@@ -104,7 +104,7 @@ export async function loadReview(id, viewer) {
   const isResponsible = !!r.responsibleId && r.responsibleId === viewerId;
   const share = canShareWithClient({ status: r.status, ticket });
   return {
-    ...base, teams, comments: r.comments.map((c) => ({ ...c, reactions: groupReactions(c.reactions || []) })), ticket, isRequester: r.requesterId === viewerId, isReviewer: !!mine, isResponsible, myDecision: mine?.decision || null,
+    ...base, teams, comments: r.comments.map((c) => ({ ...c, reactions: groupReactions(c.reactions || []), attachments: (c.attachments || []).map(({ storageKey, ...a }) => a) })), ticket, isRequester: r.requesterId === viewerId, isReviewer: !!mine, isResponsible, myDecision: mine?.decision || null,
     inOwnerTeam: ownerTeamIdsOf(r).some((t) => (v.teamIds || []).includes(t)),
     canAssign: r.status !== 'CANCELLED' && canAssignReview(r, { userId: viewerId, isAdmin: v.isAdmin, myTeamIds: v.teamIds || [] }),
     canShare: share.ok && (r.requesterId === viewerId || isResponsible || !!v.isAdmin), shareBlockedReason: share.ok ? null : share.reason,
