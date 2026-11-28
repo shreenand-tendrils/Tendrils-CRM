@@ -1,8 +1,9 @@
-import { useCallback, useEffect, useMemo, useRef, useState } from "react";
+import { useCallback, useEffect, useId, useMemo, useRef, useState } from "react";
 import { useLocation, useNavigate } from "react-router-dom";
 import {
   Plus, Link2, FileText, FileSpreadsheet, Image as ImageIcon, ExternalLink, Download, Eye, Check, MessageSquareWarning, Send, Bell,
   Undo2, RotateCcw, Upload, X, Search, Clock, Users, ChevronDown, ChevronRight, Paperclip, CheckCircle2, CircleDashed, History,
+  UserCheck, Share2, Package, Ticket as TicketIcon, MessageSquare, Pencil, SmilePlus,
 } from "lucide-react";
 import { api } from "../api";
 import { can } from "../lib/rbac";
@@ -26,6 +27,23 @@ const nameOf = (u) => u?.name || u?.email || "Someone";
 const isLate = (r) => r.dueDate && ["IN_REVIEW", "CHANGES_REQUESTED"].includes(r.status) && new Date(r.dueDate).toISOString().slice(0, 10) < new Date().toISOString().slice(0, 10);
 const fileIcon = (i) => (/sheet|excel|csv/.test(i.mimeType || "") || /\.(xlsx?|xlsm|csv)$/i.test(i.originalName || "") ? FileSpreadsheet : /^image\//.test(i.mimeType || "") ? ImageIcon : FileText);
 const hostOf = (u) => { try { return new URL(u).hostname.replace(/^www\./, ""); } catch { return u; } };
+// Timeline rows written by the system (not typed by a person): shown as quiet lines in the conversation.
+const SYS_KINDS = new Set(["SYSTEM", "ROUTED", "ASSIGNED", "REASSIGNED", "CLIENT_SHARED"]);
+const QUICK = ["👍", "✅", "👀", "❤️", "🎉", "🙏", "😂", "❓"]; // same set the server accepts (and chat uses)
+/** Add my reaction, or take it back if I already reacted (also used to undo an optimistic update). */
+const toggleReaction = (list = [], emoji, uid) => {
+  const g = list.find((x) => x.emoji === emoji);
+  if (!g) return [...list, { emoji, userIds: [uid] }];
+  const ids = g.userIds.includes(uid) ? g.userIds.filter((i) => i !== uid) : [...g.userIds, uid];
+  return ids.length ? list.map((x) => (x.emoji === emoji ? { ...x, userIds: ids } : x)) : list.filter((x) => x.emoji !== emoji);
+};
+const live = (r) => ["IN_REVIEW", "CHANGES_REQUESTED"].includes(r.status);
+const ownerOf = (r) => r.ownerTeam?.name || (r.teams?.length === 1 ? r.teams[0].name : "");
+// Mirrors the server default text of the client message (the API accepts whatever the sender edits it to).
+const clientDraft = (r, current) => {
+  const links = current.filter((i) => i.kind === "LINK");
+  return [`Product review approved: ${r.title} (v${r.version})`, ...(r.products?.length ? [`Products: ${r.products.join(", ")}`] : []), ...(links.length ? ["", "Links:", ...links.map((l) => `${l.title && l.title !== l.url ? l.title + ": " : ""}${l.url}`)] : [])].join("\n");
+};
 
 async function openItemFile(reviewId, item, { download = false } = {}) {
   const tab = !download && /^(image\/|application\/pdf)/.test(item.mimeType || "") ? window.open("", "_blank") : null;
@@ -38,7 +56,9 @@ async function openItemFile(reviewId, item, { download = false } = {}) {
 }
 
 /* ---------- adding links + files (used by the new-review window and the "add / new version" box) ---------- */
-function Collector({ links, setLinks, files, setFiles, notify, compact = false }) {
+function Collector({ links, setLinks, files, setFiles, fileProducts = [], setFileProducts, notify, compact = false }) {
+  const listId = useId();
+  const names = [...new Set([...links.map((l) => l.product), ...fileProducts].map((x) => String(x || "").trim()).filter(Boolean))];
   const [draft, setDraft] = useState("");
   const [over, setOver] = useState(false);
   const input = useRef(null);
@@ -51,7 +71,7 @@ function Collector({ links, setLinks, files, setFiles, notify, compact = false }
   const addFiles = (list) => {
     const next = [];
     for (const f of Array.from(list || [])) { const bad = checkUploadSize(f); if (bad) notify?.(bad, "error"); else next.push(f); }
-    if (next.length) setFiles((cur) => [...cur, ...next].slice(0, 12));
+    if (next.length) { setFiles((cur) => [...cur, ...next].slice(0, 12)); setFileProducts?.((cur) => [...cur, ...next.map(() => "")].slice(0, 12)); }
   };
   const commit = (silent = false) => {
     const t = draft.trim();
@@ -84,21 +104,27 @@ function Collector({ links, setLinks, files, setFiles, notify, compact = false }
       {(links.length > 0 || files.length > 0) && (
         <ul className="rv-queue">
           {links.map((l, i) => (
-            <li key={"l" + i}><Link2 size={15} /><input className="rv-q-title" value={l.title} placeholder={hostOf(l.url)} aria-label="Link title" onChange={(e) => setLinks((c) => c.map((x, j) => (j === i ? { ...x, title: e.target.value } : x)))} /><small>{hostOf(l.url)}</small><button type="button" aria-label="Remove" onClick={() => setLinks((c) => c.filter((_, j) => j !== i))}><X size={15} /></button></li>
+            <li key={"l" + i}><Link2 size={15} /><input className="rv-q-title" value={l.title} placeholder={hostOf(l.url)} aria-label="Link title" onChange={(e) => setLinks((c) => c.map((x, j) => (j === i ? { ...x, title: e.target.value } : x)))} /><small>{hostOf(l.url)}</small>
+              <input className="rv-q-prod" list={listId} value={l.product || ""} placeholder="Product" maxLength={120} aria-label="Product this link is about" onChange={(e) => setLinks((c) => c.map((x, j) => (j === i ? { ...x, product: e.target.value } : x)))} />
+              <button type="button" aria-label="Remove" onClick={() => setLinks((c) => c.filter((_, j) => j !== i))}><X size={15} /></button></li>
           ))}
           {files.map((f, i) => (
-            <li key={"f" + i}><Paperclip size={15} /><span className="rv-q-name">{f.name}</span><small>{fmtSize(f.size)}</small><button type="button" aria-label="Remove" onClick={() => setFiles((c) => c.filter((_, j) => j !== i))}><X size={15} /></button></li>
+            <li key={"f" + i}><Paperclip size={15} /><span className="rv-q-name">{f.name}</span><small>{fmtSize(f.size)}</small>
+              {setFileProducts && <input className="rv-q-prod" list={listId} value={fileProducts[i] || ""} placeholder="Product" maxLength={120} aria-label="Product this file is about" onChange={(e) => setFileProducts((c) => c.map((x, j) => (j === i ? e.target.value : x)))} />}
+              <button type="button" aria-label="Remove" onClick={() => { setFiles((c) => c.filter((_, j) => j !== i)); setFileProducts?.((c) => c.filter((_, j) => j !== i)); }}><X size={15} /></button></li>
           ))}
         </ul>
       )}
+      <datalist id={listId}>{names.map((n) => <option key={n} value={n} />)}</datalist>
     </div>
   );
 }
 
-const toForm = (fields, links, files) => {
+const toForm = (fields, links, files, fileProducts = []) => {
   const fd = new FormData();
   Object.entries(fields).forEach(([k, v]) => { if (v !== undefined && v !== null && v !== "") fd.append(k, typeof v === "string" ? v : JSON.stringify(v)); });
-  fd.append("links", JSON.stringify(links.map((l) => ({ url: l.url, title: l.title }))));
+  fd.append("links", JSON.stringify(links.map((l) => ({ url: l.url, title: l.title, product: l.product || "" }))));
+  fd.append("fileProducts", JSON.stringify(files.map((_, i) => fileProducts[i] || "")));
   files.forEach((f) => fd.append("files", f));
   return fd;
 };
@@ -113,8 +139,16 @@ function NewReviewWindow({ me, onClose, onCreated, notify }) {
   const [files, setFiles] = useState([]);
   const [teamIds, setTeamIds] = useState([]);
   const [userIds, setUserIds] = useState([]);
+  const [fileProducts, setFileProducts] = useState([]);
+  const [ownerTeamId, setOwnerTeamId] = useState("");
+  const [responsibleId, setResponsibleId] = useState("");
+  const [submitterTeamId, setSubmitterTeamId] = useState("");
+  const [ticketId, setTicketId] = useState("");
+  const [tickets, setTickets] = useState(null); // loaded only when "client approval" is opened
+  const [showClient, setShowClient] = useState(false);
   const [q, setQ] = useState("");
   const [busy, setBusy] = useState(false);
+  useEffect(() => { if (showClient && tickets === null) api.get("/tickets").then((r) => setTickets((r.data || []).filter((t) => t.organization?.type === "CLIENT" && t.visibility === "CLIENT" && t.status !== "CLOSED"))).catch(() => { setTickets([]); notify?.("Could not load client tickets", "error"); }); }, [showClient, tickets, notify]);
   useEffect(() => { api.get("/reviews/people").then((r) => setPeople(r.data)).catch(() => notify?.("Could not load teams and people", "error")); }, [notify]);
 
   const myId = me?.user?.id;
@@ -127,14 +161,19 @@ function NewReviewWindow({ me, onClose, onCreated, notify }) {
   const shownUsers = people.users.filter((u) => u.id !== myId && (!q || nameOf(u).toLowerCase().includes(q.toLowerCase())));
   const toggle = (set, id) => set((c) => (c.includes(id) ? c.filter((x) => x !== id) : [...c, id]));
   const today = new Date().toISOString().slice(0, 10);
-  const ready = title.trim() && (links.length || files.length) && reviewerSet.size > 0;
+  const myTeams = people.teams.filter((t) => (people.myTeamIds || []).includes(t.id));
+  useEffect(() => { if (myTeams.length === 1) setSubmitterTeamId(myTeams[0].id); }, [people]); // eslint-disable-line react-hooks/exhaustive-deps
+  const ownerTeam = people.teams.find((t) => t.id === ownerTeamId) || null;
+  const candidates = ownerTeam ? people.users.filter((u) => ownerTeam.userIds.includes(u.id) && u.id !== myId) : [];
+  const responsible = candidates.find((u) => u.id === responsibleId) || null;
+  const ready = title.trim() && (links.length || files.length) && (reviewerSet.size > 0 || ownerTeamId);
 
   const submit = async (e) => {
     e.preventDefault();
     if (!ready || busy) return;
     setBusy(true);
     try {
-      const { data } = await api.post("/reviews", toForm({ title: title.trim(), description: description.trim(), dueDate, teamIds, reviewerIds: userIds }, links, files));
+      const { data } = await api.post("/reviews", toForm({ title: title.trim(), description: description.trim(), dueDate, teamIds, reviewerIds: userIds, ownerTeamId, responsibleId, submitterTeamId, ticketId }, links, files, fileProducts));
       notify?.("Review sent. Reviewers were notified by email.");
       onCreated(data);
     } catch (x) { notify?.(files[0] && !x.response?.data?.error ? uploadErrorText(x, files[0]) : err(x, "Could not send the review"), "error"); } finally { setBusy(false); }
@@ -151,8 +190,32 @@ function NewReviewWindow({ me, onClose, onCreated, notify }) {
         </div>
         <label className="rv-field"><span>Note for reviewers <i>(optional)</i></span>
           <textarea rows={3} value={description} onChange={(e) => setDescription(e.target.value)} placeholder="What to focus on, what is already decided, anything they should know…" maxLength={4000} /></label>
-        <div className="rv-field"><span>Links and files</span><Collector links={links} setLinks={setLinks} files={files} setFiles={setFiles} notify={notify} /></div>
-        <div className="rv-field"><span>Who reviews? <i>Pick teams, people, or both</i></span>
+        <div className="rv-field"><span>Links and files</span><Collector links={links} setLinks={setLinks} files={files} setFiles={setFiles} fileProducts={fileProducts} setFileProducts={setFileProducts} notify={notify} />
+          <small className="muted">Tip: name the product on each link or file so reviewers see which product each one belongs to.</small></div>
+        <div className="rv-field"><span>Send to a team <i>(optional)</i></span>
+          <div className="rv-row2 even">
+            <select value={ownerTeamId} onChange={(e) => { setOwnerTeamId(e.target.value); setResponsibleId(""); }} aria-label="Team that owns this review">
+              <option value="">No team: pick people below</option>
+              {people.teams.map((t) => <option key={t.id} value={t.id}>{t.name}</option>)}
+            </select>
+            <select value={responsibleId} onChange={(e) => setResponsibleId(e.target.value)} disabled={!ownerTeam} aria-label="Responsible reviewer">
+              <option value="">{ownerTeam ? "Team picks the reviewer" : "Choose a team first"}</option>
+              {candidates.map((u) => <option key={u.id} value={u.id}>{nameOf(u)}</option>)}
+            </select>
+          </div>
+          <small className="muted">{ownerTeam ? `The ${ownerTeam.name} team can see this and choose who reviews it. Its members do not all have to review.` : "The whole team can see the review and pick one responsible reviewer, without every member becoming a reviewer."}</small>
+          {myTeams.length > 1 && (
+            <label className="rv-inline"><span>Submitting for your team</span>
+              <select value={submitterTeamId} onChange={(e) => setSubmitterTeamId(e.target.value)} aria-label="Your team"><option value="">Choose…</option>{myTeams.map((t) => <option key={t.id} value={t.id}>{t.name}</option>)}</select></label>
+          )}
+        </div>
+        <div className="rv-field"><span>Client approval <i>(optional)</i></span>
+          {!showClient
+            ? <button type="button" className="btn-soft sm rv-linkbtn" onClick={() => setShowClient(true)}><TicketIcon size={14} /> Link a client ticket</button>
+            : (<><select value={ticketId} onChange={(e) => setTicketId(e.target.value)} aria-label="Client ticket"><option value="">{tickets === null ? "Loading tickets…" : "No client ticket"}</option>{(tickets || []).map((t) => <option key={t.id} value={t.id}>{t.key} · {t.title} · {t.organization?.name}</option>)}</select>
+              <small className="muted">Once every reviewer approves, you can share it with the client on that ticket. The client is never added to this review.</small></>)}
+        </div>
+        <div className="rv-field"><span>Additional reviewers <i>Everyone you pick here must decide</i></span>
           <div className="rv-chips">
             {people.teams.map((t) => (
               <button type="button" key={t.id} className={"rv-chip" + (teamIds.includes(t.id) ? " on" : "")} onClick={() => toggle(setTeamIds, t.id)}><Users size={14} /> {t.name} <small>{t.userIds.filter((id) => id !== myId).length}</small></button>
@@ -177,7 +240,10 @@ function NewReviewWindow({ me, onClose, onCreated, notify }) {
           </div>
         </div>
         <footer className="rv-new-foot">
-          <small>{reviewerSet.size ? `${reviewerSet.size} reviewer${reviewerSet.size > 1 ? "s" : ""} will get an email and a notification.` : "Choose at least one reviewer."}</small>
+          <small>{[
+            reviewerSet.size ? `${reviewerSet.size} reviewer${reviewerSet.size > 1 ? "s" : ""} will get an email and a notification.` : "",
+            ownerTeam ? (responsible ? `${nameOf(responsible)} is responsible for the ${ownerTeam.name} team.` : `The ${ownerTeam.name} team will be told to pick a reviewer.`) : "",
+          ].filter(Boolean).join(" ") || "Choose a team or at least one reviewer."}</small>
           <div><button type="button" className="secondary" onClick={onClose}>Cancel</button><button className="primary" disabled={!ready || busy}><Send size={16} /> {busy ? "Sending…" : "Send for review"}</button></div>
         </footer>
       </form>
@@ -211,6 +277,84 @@ function ItemCard({ reviewId, item, notify }) {
   );
 }
 
+/* One comment in a Reddit-style thread: avatar + clickable thread line (collapse), reply, edit (author only), nested replies. */
+function CommentNode({ c, kids, depth, ctx }) {
+  const { me, busy, locked, send, save, react, nameFor } = ctx;
+  const [collapsed, setCollapsed] = useState(false);
+  const [picker, setPicker] = useState(false);
+  const pickRef = useRef(null);
+  useEffect(() => {
+    if (!picker) return undefined;
+    const away = (e) => { if (!pickRef.current?.contains(e.target)) setPicker(false); };
+    const esc = (e) => e.key === "Escape" && setPicker(false);
+    document.addEventListener("mousedown", away); document.addEventListener("keydown", esc);
+    return () => { document.removeEventListener("mousedown", away); document.removeEventListener("keydown", esc); };
+  }, [picker]);
+  const myId = me?.user?.id;
+  const reacts = c.reactions || [];
+  const [mode, setMode] = useState(null); // null | reply | edit
+  const [text, setText] = useState("");
+  const mine = c.author.id === me?.user?.id;
+  const sys = SYS_KINDS.has(c.kind);
+  const replies = kids.get(c.id) || [];
+  const count = (n) => 1 + (kids.get(n.id) || []).reduce((s, k) => s + count(k), 0) - 1;
+  const total = replies.reduce((s, k) => s + 1 + count(k), 0);
+  const open = (m) => { setMode(m); setText(m === "edit" ? c.body : ""); };
+  const submit = async (e) => { e.preventDefault(); const body = text.trim(); if (!body) return; const ok = await (mode === "edit" ? save(c.id, body) : send(c.id, body)); if (ok) { setMode(null); setText(""); } };
+  if (sys) return <li className={"rv-node k-" + c.kind.toLowerCase()}><div className="rv-node-main"><p className="rv-log-sys"><time>{fmtDateTime(c.createdAt)}</time> · {c.body}</p></div></li>;
+  return (
+    <li className={"rv-node k-" + c.kind.toLowerCase() + (collapsed ? " collapsed" : "")}>
+      <div className="rv-node-rail"><Avatar name={nameOf(c.author)} />{!collapsed && <button type="button" className="rv-thread-line" aria-label="Collapse thread" title="Collapse thread" onClick={() => setCollapsed(true)} />}</div>
+      <div className="rv-node-main">
+        <p className="rv-log-head"><b>{mine ? "You" : nameOf(c.author)}</b>
+          {c.kind === "APPROVED" && <span className="rv-dec ok"><CheckCircle2 size={13} /> approved</span>}
+          {c.kind === "CHANGES" && <span className="rv-dec chg"><MessageSquareWarning size={13} /> asked for changes</span>}
+          {c.kind === "VERSION" && <span className="rv-v">v{c.version}</span>}
+          <time>{fmtDateTime(c.createdAt)}</time>{c.editedAt && <em className="rv-edited" title={"Edited " + fmtDateTime(c.editedAt)}>edited</em>}
+          {collapsed && <button type="button" className="rv-expand" onClick={() => setCollapsed(false)}>[+] {total ? `${total} repl${total === 1 ? "y" : "ies"}` : "expand"}</button>}</p>
+        {!collapsed && (<>
+          {mode === "edit"
+            ? null
+            : c.body && <p className="rv-log-body">{c.body}</p>}
+          {reacts.length > 0 && (
+            <div className="rv-reacts">
+              {reacts.map((g) => { const on = g.userIds.includes(myId); const who = g.userIds.map((u) => (u === myId ? "You" : nameFor(u))).join(", "); return (
+                <button type="button" key={g.emoji} disabled={locked} className={"rv-react" + (on ? " mine" : "")} onClick={() => react(c.id, g.emoji)} title={who} aria-pressed={on} aria-label={`${g.emoji} ${g.userIds.length}: ${who}`}><span>{g.emoji}</span><i>{g.userIds.length}</i></button>); })}
+              {!locked && <button type="button" className="rv-react add" onMouseDown={(e) => e.stopPropagation()} onClick={() => setPicker((v) => !v)} aria-label="Add reaction"><SmilePlus size={14} /></button>}
+            </div>
+          )}
+          {mode ? (
+            <form className="rv-reply-form" onSubmit={submit}>
+              <textarea autoFocus rows={2} value={text} maxLength={4000} onChange={(e) => setText(e.target.value)} placeholder={mode === "edit" ? "Edit your comment" : `Reply to ${mine ? "yourself" : nameOf(c.author)}…`} aria-label={mode === "edit" ? "Edit comment" : "Reply"} />
+              <div className="rv-reply-foot"><button type="button" className="secondary sm" onClick={() => setMode(null)}>Cancel</button><button className="primary sm" disabled={busy || !text.trim() || (mode === "edit" && text.trim() === c.body)}>{mode === "edit" ? "Save" : "Reply"}</button></div>
+            </form>
+          ) : (
+            <div className="rv-node-actions">
+              {!locked && <span className="rv-pick-wrap" ref={pickRef}>
+                <button type="button" onClick={() => setPicker((v) => !v)} aria-haspopup="true" aria-expanded={picker}><SmilePlus size={13} /> React</button>
+                {picker && <div className="rv-picker" role="menu">{QUICK.map((e) => <button type="button" role="menuitem" key={e} className={reacts.find((g) => g.emoji === e)?.userIds.includes(myId) ? "on" : ""} aria-label={`React ${e}`} onClick={() => { react(c.id, e); setPicker(false); }}>{e}</button>)}</div>}
+              </span>}
+              {!locked && <button type="button" onClick={() => open("reply")}><MessageSquare size={13} /> Reply</button>}
+              {!locked && mine && c.kind === "COMMENT" && <button type="button" onClick={() => open("edit")}><Pencil size={13} /> Edit</button>}
+              {replies.length > 0 && <button type="button" onClick={() => setCollapsed(true)}>Hide {total} repl{total === 1 ? "y" : "ies"}</button>}
+            </div>
+          )}
+          {replies.length > 0 && <ul className={"rv-replies" + (depth >= 5 ? " flat" : "")}>{replies.map((k) => <CommentNode key={k.id} c={k} kids={kids} depth={depth + 1} ctx={ctx} />)}</ul>}
+        </>)}
+      </div>
+    </li>
+  );
+}
+
+/* Items of one version, grouped by product when any item names one (otherwise the same flat list as before). */
+function ItemGroups({ reviewId, items, notify }) {
+  const named = [...new Set(items.filter((i) => i.productName).map((i) => i.productName))];
+  const flat = (list) => <div className="rv-items">{list.map((i) => <ItemCard key={i.id} reviewId={reviewId} item={i} notify={notify} />)}</div>;
+  if (!named.length) return flat(items);
+  const groups = [...named.map((n) => [n, items.filter((i) => i.productName === n)]), ...(items.some((i) => !i.productName) ? [["Other items", items.filter((i) => !i.productName)]] : [])];
+  return <div className="rv-groups">{groups.map(([n, list]) => <div key={n} className="rv-group"><h4><Package size={14} /> {n} <small>{list.length} item{list.length === 1 ? "" : "s"}</small></h4>{flat(list)}</div>)}</div>;
+}
+
 function ReviewDetail({ id, me, notify, onChanged }) {
   const [r, setR] = useState(null);
   const [busy, setBusy] = useState(false);
@@ -222,10 +366,22 @@ function ReviewDetail({ id, me, notify, onChanged }) {
   const [files, setFiles] = useState([]);
   const [asVersion, setAsVersion] = useState(true);
   const [versionNote, setVersionNote] = useState("");
+  const [fileProducts, setFileProducts] = useState([]);
+  const [view, setView] = useState("chat"); // conversation | history
+  const [people, setPeople] = useState(null);
+  const [assignOpen, setAssignOpen] = useState(false);
+  const [teamSel, setTeamSel] = useState("");
+  const [respSel, setRespSel] = useState("");
+  const [tickets, setTickets] = useState(null);
+  const [ticketOpen, setTicketOpen] = useState(false);
+  const [ticketSel, setTicketSel] = useState("");
+  const [shareOpen, setShareOpen] = useState(false);
+  const [shareText, setShareText] = useState("");
   const logRef = useRef(null);
+  const isAdminUser = can(me, "admin.view");
 
   const load = useCallback(() => api.get(`/reviews/${id}`).then((x) => { setR(x.data); return x.data; }).catch((e) => { notify?.(err(e, "Could not open this review"), "error"); setR(null); }), [id, notify]);
-  useEffect(() => { setR(null); setNote(""); setComment(""); setAdding(false); setLinks([]); setFiles([]); load(); }, [load]);
+  useEffect(() => { setR(null); setNote(""); setComment(""); setAdding(false); setLinks([]); setFiles([]); setFileProducts([]); setAssignOpen(false); setShareOpen(false); setTicketOpen(false); setView("chat"); load(); }, [load]);
   useEffect(() => { const el = logRef.current; if (el) el.scrollTop = el.scrollHeight; }, [r?.comments?.length]);
 
   const act = async (fn, okMsg) => {
@@ -245,8 +401,28 @@ function ReviewDetail({ id, me, notify, onChanged }) {
   const pending = r.counts.pending;
 
   const decide = (decision) => act(() => api.post(`/reviews/${r.id}/decision`, { decision, note }), decision === "APPROVED" ? "Approved" : "Changes sent to the requester").then((ok) => ok && setNote(""));
+  const kids = new Map(); const tops = [];
+  const ids = new Set(r.comments.map((c) => c.id));
+  r.comments.forEach((c) => { if (c.parentId && ids.has(c.parentId)) kids.set(c.parentId, [...(kids.get(c.parentId) || []), c]); else tops.push(c); });
+  const nameMap = new Map([[r.requester?.id, nameOf(r.requester)], ...r.reviewers.map((x) => [x.userId, nameOf(x.user)]), ...r.comments.map((c) => [c.author.id, nameOf(c.author)])]);
+  const react = async (cid, emoji) => {
+    const uid = me?.user?.id; if (!uid) return;
+    const apply = (fn) => setR((cur) => (cur ? { ...cur, comments: cur.comments.map((c) => (c.id === cid ? { ...c, reactions: fn(c.reactions || []) } : c)) } : cur));
+    apply((l) => toggleReaction(l, emoji, uid)); // instant, then confirmed (or undone) by the server
+    try { const { data } = await api.put(`/reviews/${r.id}/comments/${cid}/reaction`, { emoji }); apply(() => data.reactions); }
+    catch (e) { apply((l) => toggleReaction(l, emoji, uid)); notify?.(err(e, "Could not save your reaction"), "error"); }
+  };
+  const threadCtx = { me, busy, react, nameFor: (u) => nameMap.get(u) || "Someone", locked: r.status === "CANCELLED", send: (parentId, body) => act(() => api.post(`/reviews/${r.id}/comments`, { body, parentId })), save: (cid, body) => act(() => api.patch(`/reviews/${r.id}/comments/${cid}`, { body }), "Comment updated") };
   const sendComment = (e) => { e.preventDefault(); if (!comment.trim()) return; act(() => api.post(`/reviews/${r.id}/comments`, { body: comment.trim() })).then((ok) => ok && setComment("")); };
-  const addItems = () => act(() => api.post(`/reviews/${r.id}/items`, toForm({ newVersion: String(asVersion), note: versionNote.trim() }, links, files)), asVersion ? "New version sent. Reviewers were notified." : "Added").then((ok) => { if (ok) { setAdding(false); setLinks([]); setFiles([]); setVersionNote(""); } });
+  const addItems = () => act(() => api.post(`/reviews/${r.id}/items`, toForm({ newVersion: String(asVersion), note: versionNote.trim() }, links, files, fileProducts)), asVersion ? "New version sent. Reviewers were notified." : "Added").then((ok) => { if (ok) { setAdding(false); setLinks([]); setFiles([]); setFileProducts([]); setVersionNote(""); } });
+  const loadPeople = () => { if (!people) api.get("/reviews/people").then((x) => setPeople(x.data)).catch(() => notify?.("Could not load teams and people", "error")); };
+  const openAssign = () => { loadPeople(); setTeamSel(r.ownerTeamId || ""); setRespSel(r.responsibleId || ""); setAssignOpen((v) => !v); };
+  const saveAssign = () => act(() => api.post(`/reviews/${r.id}/assign`, { ownerTeamId: teamSel || null, responsibleId: respSel || null }), "Assignment saved").then((ok) => ok && setAssignOpen(false));
+  const takeIt = () => act(() => api.post(`/reviews/${r.id}/assign`, { responsibleId: me?.user?.id }), "You are now the responsible reviewer");
+  const openTicket = () => { setTicketOpen((v) => !v); setTicketSel(r.ticketId || ""); if (tickets === null) api.get("/tickets").then((x) => setTickets((x.data || []).filter((t) => t.organization?.type === "CLIENT" && t.visibility === "CLIENT" && t.status !== "CLOSED"))).catch(() => { setTickets([]); notify?.("Could not load client tickets", "error"); }); };
+  const saveTicket = () => act(() => api.post(`/reviews/${r.id}/ticket`, { ticketId: ticketSel || null }), ticketSel ? "Client ticket linked" : "Client ticket unlinked").then((ok) => ok && setTicketOpen(false));
+  const openShare = () => { setShareText(clientDraft(r, current)); setShareOpen((v) => !v); };
+  const sendShare = () => act(() => api.post(`/reviews/${r.id}/share-client`, { body: shareText.trim() }), "Shared with the client on the ticket").then((ok) => ok && setShareOpen(false));
 
   return (
     <div className="rv-detail">
@@ -257,6 +433,7 @@ function ReviewDetail({ id, me, notify, onChanged }) {
             <span className={"rv-status " + st.cls}>{st.label}</span>
             <span className="rv-v">v{r.version}</span>
             <span><Avatar name={nameOf(r.requester)} /> {r.isRequester ? "You" : nameOf(r.requester)} asked · {fmtDate(r.createdAt)}</span>
+            {r.products?.length > 0 && <span title={r.products.join(", ")}><Package size={13} /> {r.products.length} product{r.products.length > 1 ? "s" : ""}</span>}
             {r.dueDate && <span className={"rv-due" + (isLate(r) ? " late" : "")}><Clock size={13} /> Due {fmtDate(r.dueDate)}{isLate(r) ? " · overdue" : ""}</span>}
           </div>
         </div>
@@ -270,15 +447,46 @@ function ReviewDetail({ id, me, notify, onChanged }) {
         )}
       </header>
 
+      <section className="rv-own" aria-label="Who is involved">
+        <div><small>Submitted by</small><b><Avatar name={nameOf(r.requester)} /> {r.isRequester ? "You" : nameOf(r.requester)}</b><span>{r.submitterTeam ? `${r.submitterTeam.name} team` : "No team recorded"}</span></div>
+        <div><small>Owning team</small><b><Users size={14} /> {ownerOf(r) || "Not routed to a team"}</b><span>{r.ownerTeam ? "Can see it and pick the reviewer" : r.teams?.length ? "Every member reviews" : "Individual reviewers"}</span></div>
+        <div><small>Responsible reviewer</small><b>{r.responsible ? <><Avatar name={nameOf(r.responsible)} /> {r.responsibleId === me?.user?.id ? "You" : nameOf(r.responsible)}</> : "Not assigned yet"}</b><span>{r.responsible ? "Makes the call for the team" : r.ownerTeam ? "Waiting for the team" : ""}</span></div>
+        <div className={"rv-next " + (r.pendingAction?.code || "").toLowerCase()}><small>Next step</small><b>{r.pendingAction?.text}</b><span>{r.pendingAction?.by === "team" ? "Team action" : r.pendingAction?.by === "requester" ? (r.isRequester ? "Your action" : "Requester's action") : r.pendingAction?.by === "reviewer" ? "Reviewer's action" : ""}</span></div>
+        {r.canAssign && (
+          <div className="rv-own-actions">
+            {r.inOwnerTeam && !r.isResponsible && !r.isRequester && <button className="btn-soft sm" disabled={busy} onClick={takeIt}><UserCheck size={14} /> I'll review this</button>}
+            <button className="btn-soft sm" disabled={busy} onClick={openAssign}><Users size={14} /> {r.ownerTeam || r.responsible ? "Reassign" : "Assign"}</button>
+          </div>
+        )}
+      </section>
+      {assignOpen && (
+        <section className="rv-sec rv-assign">
+          <h3>Route and assign <small>Nothing is deleted. Each change is added to the history.</small></h3>
+          <div className="rv-row2 even">
+            <label className="rv-field"><span>Owning team</span>
+              <select value={teamSel} onChange={(e) => { setTeamSel(e.target.value); setRespSel(""); }} disabled={!people}>
+                <option value="">{people ? "No team" : "Loading…"}</option>
+                {(people?.teams || []).map((t) => <option key={t.id} value={t.id}>{t.name}</option>)}
+              </select></label>
+            <label className="rv-field"><span>Responsible reviewer</span>
+              <select value={respSel} onChange={(e) => setRespSel(e.target.value)} disabled={!people}>
+                <option value="">{teamSel ? "Team picks later" : "Nobody"}</option>
+                {(people?.users || []).filter((u) => u.id !== r.requesterId && (!teamSel || (people.teams.find((t) => t.id === teamSel)?.userIds || []).includes(u.id))).map((u) => <option key={u.id} value={u.id}>{nameOf(u)}</option>)}
+              </select></label>
+          </div>
+          <div className="rv-add-foot"><button className="secondary" onClick={() => setAssignOpen(false)}>Cancel</button><button className="primary" disabled={busy || !people || (teamSel === (r.ownerTeamId || "") && respSel === (r.responsibleId || ""))} onClick={saveAssign}>Save</button></div>
+        </section>
+      )}
+
       {r.description && <p className="rv-desc">{r.description}</p>}
 
       <section className="rv-sec">
         <div className="rv-sec-head"><h3>What to review <small>version {r.version}</small></h3>
           {r.isRequester && r.status !== "CANCELLED" && <button className="btn-soft sm" onClick={() => setAdding((v) => !v)}><Plus size={14} /> Add or upload new version</button>}</div>
-        <div className="rv-items">{current.map((i) => <ItemCard key={i.id} reviewId={r.id} item={i} notify={notify} />)}{!current.length && <small className="muted">Nothing attached to this version.</small>}</div>
+        <ItemGroups reviewId={r.id} items={current} notify={notify} />{!current.length && <small className="muted">Nothing attached to this version.</small>}
         {adding && (
           <div className="rv-add">
-            <Collector links={links} setLinks={setLinks} files={files} setFiles={setFiles} notify={notify} compact />
+            <Collector links={links} setLinks={setLinks} files={files} setFiles={setFiles} fileProducts={fileProducts} setFileProducts={setFileProducts} notify={notify} compact />
             <label className="rv-check"><input type="checkbox" checked={asVersion} onChange={(e) => setAsVersion(e.target.checked)} /> <span><b>This is a new version</b> · resets every reviewer's decision and notifies them</span></label>
             {asVersion && <input className="rv-vnote" value={versionNote} onChange={(e) => setVersionNote(e.target.value)} placeholder="What changed? (shown to reviewers)" maxLength={1000} />}
             <div className="rv-add-foot"><button className="secondary" onClick={() => setAdding(false)}>Cancel</button><button className="primary" disabled={busy || (!links.length && !files.length)} onClick={addItems}><Send size={15} /> {asVersion ? `Send v${r.version + 1}` : "Add"}</button></div>
@@ -287,7 +495,7 @@ function ReviewDetail({ id, me, notify, onChanged }) {
         {older.length > 0 && (
           <div className="rv-old">
             <button type="button" className="rv-old-toggle" onClick={() => setShowOld((v) => !v)}>{showOld ? <ChevronDown size={15} /> : <ChevronRight size={15} />} Earlier versions ({olderVersions.map((v) => "v" + v).join(", ")})</button>
-            {showOld && olderVersions.map((v) => (<div key={v} className="rv-old-group"><h4>Version {v}</h4><div className="rv-items">{older.filter((i) => i.version === v).map((i) => <ItemCard key={i.id} reviewId={r.id} item={i} notify={notify} />)}</div></div>))}
+            {showOld && olderVersions.map((v) => (<div key={v} className="rv-old-group"><h4>Version {v}</h4><ItemGroups reviewId={r.id} items={older.filter((i) => i.version === v)} notify={notify} /></div>))}
           </div>
         )}
       </section>
@@ -296,15 +504,42 @@ function ReviewDetail({ id, me, notify, onChanged }) {
         <div className="rv-sec-head"><h3>Reviewers <small>{r.counts.approved} of {r.counts.total} approved</small></h3></div>
         <div className="rv-progress" aria-hidden><i className="ok" style={{ width: `${(r.counts.approved / Math.max(1, r.counts.total)) * 100}%` }} /><i className="chg" style={{ width: `${(r.counts.changes / Math.max(1, r.counts.total)) * 100}%` }} /></div>
         {r.teams.length > 0 && <div className="rv-teams">{r.teams.map((t) => <span key={t.id} className="chip-link"><Users size={12} /> {t.name}</span>)}</div>}
+        {!r.reviewers.length && <small className="muted">{r.ownerTeam ? `Nobody is assigned yet. Anyone in the ${r.ownerTeam.name} team can take it or hand it to a teammate.` : "No reviewers on this request."}</small>}
         <ul className="rv-reviewers">
           {r.reviewers.map((x) => { const d = DECISION[x.decision]; return (
             <li key={x.userId}>
               <Avatar name={nameOf(x.user)} />
-              <span className="rv-r-main"><b>{x.userId === me?.user?.id ? "You" : nameOf(x.user)}</b>{x.note && <small>“{x.note}”</small>}</span>
+              <span className="rv-r-main"><b>{x.userId === me?.user?.id ? "You" : nameOf(x.user)}{x.userId === r.responsibleId && <em className="rv-resp">Responsible</em>}</b>{x.note && <small>“{x.note}”</small>}</span>
               <span className={"rv-dec " + d.cls}><d.Icon size={14} /> {d.label}</span>
             </li>); })}
         </ul>
       </section>
+
+      {(r.ticket || ((r.isRequester || isAdminUser) && r.status !== "CANCELLED")) && (
+        <section className="rv-sec rv-client">
+          <div className="rv-sec-head"><h3><TicketIcon size={15} /> Client approval <small>shared only through the client's ticket</small></h3>
+            {(r.isRequester || isAdminUser) && r.status !== "CANCELLED" && <button className="btn-soft sm" onClick={openTicket}>{r.ticket ? "Change ticket" : "Link a client ticket"}</button>}</div>
+          {r.ticket
+            ? <p className="rv-client-line"><b>{r.ticket.key}</b> · {r.ticket.title} <small>{r.ticket.organization?.name}</small>{r.sharedWithClientAt && <span className="rv-dec ok"><CheckCircle2 size={13} /> Shared {fmtDate(r.sharedWithClientAt)}</span>}</p>
+            : <small className="muted">No client ticket linked. Link one if the client needs to approve this.</small>}
+          {r.ticket && !r.canShare && !r.sharedWithClientAt && r.shareBlockedReason && <small className="muted">{r.shareBlockedReason}</small>}
+          {ticketOpen && (
+            <div className="rv-add">
+              <select value={ticketSel} onChange={(e) => setTicketSel(e.target.value)} aria-label="Client ticket"><option value="">{tickets === null ? "Loading tickets…" : "No client ticket"}</option>{(tickets || []).map((t) => <option key={t.id} value={t.id}>{t.key} · {t.title} · {t.organization?.name}</option>)}</select>
+              <div className="rv-add-foot"><button className="secondary" onClick={() => setTicketOpen(false)}>Cancel</button><button className="primary" disabled={busy || tickets === null || ticketSel === (r.ticketId || "")} onClick={saveTicket}>Save</button></div>
+            </div>
+          )}
+          {r.canShare && !shareOpen && <div><button className="btn-soft sm" onClick={openShare}><Share2 size={14} /> {r.sharedWithClientAt ? "Share again" : "Share with client"}</button></div>}
+          {shareOpen && (
+            <div className="rv-add">
+              <label className="rv-field"><span>Message the client will see on {r.ticket?.key}</span>
+                <textarea rows={6} value={shareText} onChange={(e) => setShareText(e.target.value)} maxLength={4000} /></label>
+              <small className="muted">Only this text goes to the client, as a client-visible comment on their ticket. This review's conversation, notes and files stay internal.</small>
+              <div className="rv-add-foot"><button className="secondary" onClick={() => setShareOpen(false)}>Cancel</button><button className="primary" disabled={busy || !shareText.trim()} onClick={sendShare}><Send size={15} /> Share on ticket</button></div>
+            </div>
+          )}
+        </section>
+      )}
 
       {canReview && (
         <section className="rv-sec rv-decide">
@@ -318,25 +553,25 @@ function ReviewDetail({ id, me, notify, onChanged }) {
       )}
 
       <section className="rv-sec">
-        <div className="rv-sec-head"><h3><History size={15} /> Conversation</h3></div>
-        <ul className="rv-log" ref={logRef}>
-          {r.comments.map((c) => (
-            <li key={c.id} className={"k-" + c.kind.toLowerCase()}>
-              <Avatar name={nameOf(c.author)} />
-              <div><p className="rv-log-head"><b>{c.author.id === me?.user?.id ? "You" : nameOf(c.author)}</b>
-                {c.kind === "APPROVED" && <span className="rv-dec ok"><CheckCircle2 size={13} /> approved</span>}
-                {c.kind === "CHANGES" && <span className="rv-dec chg"><MessageSquareWarning size={13} /> asked for changes</span>}
-                {c.kind === "VERSION" && <span className="rv-v">v{c.version}</span>}
-                <time>{fmtDateTime(c.createdAt)}</time></p>
-                {c.body && c.kind !== "SYSTEM" && <p className="rv-log-body">{c.body}</p>}
-                {c.kind === "SYSTEM" && <p className="rv-log-sys">{c.body}</p>}</div>
-            </li>
-          ))}
+        <div className="rv-sec-head"><h3><History size={15} /> {view === "chat" ? "Conversation" : "History"} <small>{view === "chat" ? "internal only" : "every important action, oldest first"}</small></h3>
+          <div className="rv-seg" role="tablist"><button role="tab" aria-selected={view === "chat"} className={view === "chat" ? "on" : ""} onClick={() => setView("chat")}>Conversation</button><button role="tab" aria-selected={view === "history"} className={view === "history" ? "on" : ""} onClick={() => setView("history")}>History</button></div></div>
+        {view === "history" ? (
+          <ol className="rv-hist">
+            {r.comments.map((c) => {
+              const who = c.author.id === me?.user?.id ? "You" : nameOf(c.author);
+              const text = c.kind === "APPROVED" ? "approved" : c.kind === "CHANGES" ? "asked for changes" : c.kind === "VERSION" ? `uploaded version ${c.version}${c.body && !/^Uploaded version/.test(c.body) ? `: ${c.body}` : ""}` : c.kind === "COMMENT" ? `commented: “${c.body.length > 90 ? c.body.slice(0, 90) + "…" : c.body}”` : c.body;
+              return <li key={c.id} className={"h-" + c.kind.toLowerCase()}><time>{fmtDateTime(c.createdAt)}</time><span><b>{SYS_KINDS.has(c.kind) && c.kind !== "SYSTEM" ? "" : who + " "}</b>{SYS_KINDS.has(c.kind) && c.kind !== "SYSTEM" ? <>{text}<small> · {who}</small></> : text}{c.kind !== "SYSTEM" && c.version ? <i className="rv-v">v{c.version}</i> : null}</span></li>;
+            })}
+          </ol>
+        ) : (<>
+        <ul className="rv-log rv-threads" ref={logRef}>
+          {tops.map((c) => <CommentNode key={c.id} c={c} kids={kids} depth={0} ctx={threadCtx} />)}
         </ul>
         <form className="rv-comment" onSubmit={sendComment}>
           <input value={comment} onChange={(e) => setComment(e.target.value)} placeholder="Write a comment…" maxLength={4000} aria-label="Comment" />
           <button className="primary" disabled={busy || !comment.trim()} aria-label="Send comment"><Send size={16} /></button>
         </form>
+        </>)}
       </section>
     </div>
   );
@@ -349,6 +584,9 @@ export default function ReviewsPage({ me, notify }) {
   const [rows, setRows] = useState(null);
   const [tab, setTab] = useState("todo");
   const [q, setQ] = useState("");
+  const [fStatus, setFStatus] = useState("");
+  const [fTeam, setFTeam] = useState("");
+  const [fResp, setFResp] = useState(""); // "" anyone | me | none
   const [showNew, setShowNew] = useState(false);
   const openId = new URLSearchParams(loc.search).get("open");
   const isAdmin = can(me, "admin.view");
@@ -356,23 +594,29 @@ export default function ReviewsPage({ me, notify }) {
   const load = useCallback(() => api.get("/reviews").then((r) => setRows(r.data)).catch((e) => { notify?.(err(e, "Could not load reviews"), "error"); setRows([]); }), [notify]);
   useEffect(() => { load(); }, [load]);
 
-  const live = (r) => ["IN_REVIEW", "CHANGES_REQUESTED"].includes(r.status);
   const groups = useMemo(() => {
     const all = rows || [];
     return {
       todo: all.filter((r) => r.myDecision === "PENDING" && live(r)),
       mine: all.filter((r) => r.isRequester),
+      team: all.filter((r) => r.forMyTeam),
       all,
     };
   }, [rows]);
+  const teamOptions = useMemo(() => [...new Map((rows || []).filter((r) => r.ownerTeam).map((r) => [r.ownerTeam.id, r.ownerTeam.name])).entries()], [rows]);
+  const filtering = !!(fStatus || fTeam || fResp);
   useEffect(() => { if (rows && tab === "todo" && !groups.todo.length && groups.mine.length) setTab("mine"); }, [rows]); // eslint-disable-line react-hooks/exhaustive-deps
-  const shown = (groups[tab] || []).filter((r) => !q || (r.title + " " + nameOf(r.requester)).toLowerCase().includes(q.toLowerCase()));
+  const hay = (r) => [r.title, nameOf(r.requester), r.submitterTeam?.name, r.ownerTeam?.name, r.responsible ? nameOf(r.responsible) : "", ...(r.products || [])].join(" ").toLowerCase();
+  const shown = (groups[tab] || []).filter((r) => (!q || hay(r).includes(q.toLowerCase()))
+    && (!fStatus || r.status === fStatus)
+    && (!fTeam || r.ownerTeamId === fTeam)
+    && (!fResp || (fResp === "me" ? r.isResponsible : !r.responsibleId)));
   const select = (id) => navigate(id ? `/reviews?open=${id}` : "/reviews", { replace: true });
 
   // Opened from a notification or email link for a review that is not in the current tab: show it anyway.
   useEffect(() => { if (openId && rows && !shown.some((r) => r.id === openId) && (rows || []).some((r) => r.id === openId)) setTab("all"); }, [openId, rows]); // eslint-disable-line react-hooks/exhaustive-deps
 
-  const tabs = [["todo", "To review", groups.todo.length], ["mine", "Asked by me", groups.mine.length], ...(isAdmin ? [["all", "Everything", groups.all.length]] : [])];
+  const tabs = [["todo", "To review", groups.todo.length], ["team", "My team", groups.team.filter(live).length], ["mine", "Asked by me", groups.mine.length], ...(isAdmin ? [["all", "Everything", groups.all.length]] : [])];
 
   return (
     <div className={"rv-page" + (openId ? " has-open" : "")}>
@@ -381,11 +625,17 @@ export default function ReviewsPage({ me, notify }) {
           <div className="rv-tabs" role="tablist">{tabs.map(([k, label, n]) => <button key={k} role="tab" aria-selected={tab === k} className={tab === k ? "on" : ""} onClick={() => setTab(k)}>{label}{n > 0 && <i>{n}</i>}</button>)}</div>
           {can(me, "review.request") && <button className="primary rv-new-btn" onClick={() => setShowNew(true)}><Plus size={16} /> New review</button>}
         </div>
-        <div className="rv-search wide"><Search size={15} /><input value={q} onChange={(e) => setQ(e.target.value)} placeholder="Search reviews" aria-label="Search reviews" /></div>
+        <div className="rv-search wide"><Search size={15} /><input value={q} onChange={(e) => setQ(e.target.value)} placeholder="Search title, product, team or person" aria-label="Search reviews" /></div>
+        <div className="rv-filters">
+          <select value={fStatus} onChange={(e) => setFStatus(e.target.value)} aria-label="Filter by status"><option value="">Any status</option>{Object.entries(STATUS).map(([k, v]) => <option key={k} value={k}>{v.label}</option>)}</select>
+          <select value={fTeam} onChange={(e) => setFTeam(e.target.value)} aria-label="Filter by owning team"><option value="">Any team</option>{teamOptions.map(([id, name]) => <option key={id} value={id}>{name}</option>)}</select>
+          <select value={fResp} onChange={(e) => setFResp(e.target.value)} aria-label="Filter by responsible reviewer"><option value="">Anyone responsible</option><option value="me">Me</option><option value="none">Not assigned</option></select>
+          {filtering && <button type="button" className="rv-clear" onClick={() => { setFStatus(""); setFTeam(""); setFResp(""); }}>Clear</button>}
+        </div>
         <div className="rv-rows">
           {rows === null && <small className="muted pad">Loading…</small>}
           {rows && !shown.length && (
-            <EmptyState icon={<Eye size={26} />} title={tab === "todo" ? "Nothing waiting for you" : "No reviews here yet"} text={tab === "todo" ? "When someone asks you to review something, it shows up here and in your email." : can(me, "review.request") ? "Use New review to share links or files for review." : "Reviews you are part of will appear here."} />
+            <EmptyState icon={<Eye size={26} />} title={filtering || q ? "Nothing matches" : tab === "todo" ? "Nothing waiting for you" : tab === "team" ? "Nothing sent to your team" : "No reviews here yet"} text={filtering || q ? "Try clearing the filters or the search." : tab === "todo" ? "When someone asks you to review something, it shows up here and in your email." : tab === "team" ? "Reviews routed to a team you are in show up here, so you can take one or hand it to a teammate." : can(me, "review.request") ? "Use New review to share links or files for review." : "Reviews you are part of will appear here."} />
           )}
           {shown.map((r) => {
             const st = STATUS[r.status];
@@ -393,9 +643,15 @@ export default function ReviewsPage({ me, notify }) {
               <button key={r.id} className={"rv-row" + (openId === r.id ? " on" : "")} onClick={() => select(r.id)}>
                 <span className="rv-row-top"><b>{r.title}</b><span className={"rv-status " + st.cls}>{st.label}</span></span>
                 <span className="rv-row-sub">
-                  <span>{r.isRequester ? "You" : nameOf(r.requester)}</span><span>·</span><span>v{r.version}</span><span>·</span><span>{r.itemCount} item{r.itemCount === 1 ? "" : "s"}</span>
+                  <span>{r.isRequester ? "You" : nameOf(r.requester)}{r.submitterTeam ? ` (${r.submitterTeam.name})` : ""}</span><span>·</span><span>v{r.version}</span><span>·</span><span>{r.itemCount} item{r.itemCount === 1 ? "" : "s"}</span>
                   {r.dueDate && <><span>·</span><span className={isLate(r) ? "late" : ""}>due {fmtDate(r.dueDate)}</span></>}
                 </span>
+                <span className="rv-row-own">
+                  <span title="Owning team"><Users size={12} /> {ownerOf(r) || "No team"}</span>
+                  <span title="Responsible reviewer"><UserCheck size={12} /> {r.responsible ? (r.isResponsible ? "You" : nameOf(r.responsible)) : "Not assigned"}</span>
+                </span>
+                {r.products?.length > 0 && <span className="rv-row-prods"><Package size={12} /> {r.products.slice(0, 2).join(", ")}{r.products.length > 2 ? ` +${r.products.length - 2}` : ""}</span>}
+                <span className="rv-row-next">{r.pendingAction?.text}</span>
                 <span className="rv-row-bar"><i className="ok" style={{ width: `${(r.counts.approved / Math.max(1, r.counts.total)) * 100}%` }} /><i className="chg" style={{ width: `${(r.counts.changes / Math.max(1, r.counts.total)) * 100}%` }} /><em>{r.counts.approved}/{r.counts.total}</em></span>
                 {r.myDecision === "PENDING" && live(r) && <span className="rv-you">Waiting for you</span>}
               </button>

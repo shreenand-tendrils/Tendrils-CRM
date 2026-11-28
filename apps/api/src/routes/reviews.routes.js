@@ -4,14 +4,18 @@ import path from 'node:path';
 import fs from 'node:fs';
 import { prisma } from '../db.js';
 import { env } from '../config/env.js';
-import { requireInternal, requirePermission } from '../middleware/index.js';
+import { requireInternal, requirePermission, internalTeamIds, ctxOf } from '../middleware/index.js';
 import { AppError } from '../errors/AppError.js';
 import { diskStorage, storagePath, discard } from '../services/storage.js';
 import { logActivity } from '../services/activity.js';
+import { addTicketComment } from '../services/index.js';
+import { loadVisibleTicket } from '../services/tickets.service.js';
 import {
   computeStatus, normalizeLinks, parseDue, todayUtc, jsonList, resolveReviewers, reviewInclude, loadReview, shape,
-  canSeeReview, refreshStatus, pingReview,
+  canSeeReview, refreshStatus, pingReview, teamNames, linkedTicket, activeInternalTeam, assertResponsible, teamStaffIds,
 } from '../services/reviews.service.js';
+import { REACTION_EMOJIS, groupReactions } from '../services/chatLogic.js';
+import { REPLYABLE_KINDS, replyTarget, canEditComment, parseProducts, cleanProduct, canAssignReview, canClearTeam, canShareWithClient, clientShareBody, distinctProducts } from '../services/reviewRules.js';
 
 const router = Router();
 router.use('/reviews', requireInternal); // product reviews are staff-only
@@ -28,18 +32,43 @@ const withFiles = (req, res, next) => files(req, res, (err) => (err ? next(err i
 const isAdmin = (req) => req.can('admin.view');
 const me = (req) => req.currentUser.id;
 const cleanText = (v, max) => String(v ?? '').trim().slice(0, max);
+const myTeams = (req) => internalTeamIds(req);
+const viewerOf = (req) => ({ id: me(req), isAdmin: isAdmin(req), teamIds: myTeams(req) });
+const personName = (u) => u?.name || u?.email || 'Someone';
 
-async function itemRows({ reviewId, version, addedById, links, uploaded }) {
+/** Teams of the signed-in person that are internal teams (a person who is also a client may sit in client-side teams too). */
+async function myInternalTeamIds(req) {
+  const ids = myTeams(req);
+  if (!ids.length) return [];
+  return (await prisma.team.findMany({ where: { id: { in: ids }, isActive: true, organization: { type: 'INTERNAL' } }, select: { id: true } })).map((t) => t.id);
+}
+
+/** Timeline rows for one action. createdAt is spaced by 1 ms so rows written together keep their order. */
+const rlog = (req, r, action, summary, metadata) => logActivity({ actorId: me(req), organizationId: null, entityType: 'ProductReview', entityId: r.id, action, summary: `${summary}: ${r.title}`, metadata });
+const eventRows = (reviewId, authorId, version, events) => {
+  const base = Date.now();
+  return events.map((e, i) => ({ reviewId, authorId, version, kind: e.kind, body: e.body, createdAt: new Date(base + i) }));
+};
+
+/** A ticket that may be linked for client approval: one this person can open (existing ticket access), client-visible, client org, not closed. */
+async function assertClientTicket(req, ticketId) {
+  await loadVisibleTicket(ctxOf(req), ticketId); // same access rule as the ticket itself: unknown or hidden tickets are a 404
+  const t = await linkedTicket(ticketId);
+  if (!t || t.organization?.type !== 'CLIENT' || t.visibility !== 'CLIENT' || t.status === 'CLOSED') throw new AppError('Link an open client ticket that the client can see.', 400, 'REVIEW_BAD_TICKET');
+  return t;
+}
+
+async function itemRows({ reviewId, version, addedById, links, uploaded, fileProducts = [] }) {
   return [
-    ...links.map((l) => ({ reviewId, version, addedById, kind: 'LINK', title: l.title, url: l.url })),
-    ...uploaded.map((f) => ({ reviewId, version, addedById, kind: 'FILE', title: path.basename(f.originalname).slice(0, 200), originalName: path.basename(f.originalname).slice(0, 255), storageKey: f.filename, mimeType: f.mimetype, size: f.size })),
+    ...links.map((l) => ({ reviewId, version, addedById, kind: 'LINK', productName: l.product || null, title: l.title, url: l.url })),
+    ...uploaded.map((f, i) => ({ reviewId, version, addedById, kind: 'FILE', productName: fileProducts[i] || null, title: path.basename(f.originalname).slice(0, 200), originalName: path.basename(f.originalname).slice(0, 255), storageKey: f.filename, mimeType: f.mimetype, size: f.size })),
   ];
 }
 const discardAll = (list = []) => Promise.all(list.map((f) => discard(f).catch(() => {})));
 
 async function mustLoad(req, id, { requester = false } = {}) {
   const r = await prisma.productReview.findUnique({ where: { id }, include: { reviewers: true } });
-  if (!r || !canSeeReview(r, me(req), isAdmin(req))) throw new AppError('Review not found', 404);
+  if (!r || !canSeeReview(r, me(req), isAdmin(req), myTeams(req))) throw new AppError('Review not found', 404);
   if (requester && r.requesterId !== me(req)) throw new AppError('Only the person who asked for this review can do that.', 403, 'REVIEW_REQUESTER_ONLY');
   return r;
 }
@@ -57,16 +86,22 @@ router.get('/reviews/people', async (req, res) => {
     }),
   ]);
   res.json({
-    users,
+    users, myTeamIds: myTeams(req),
     teams: teams.map((t) => ({ id: t.id, name: t.name, userIds: t.members.filter((m) => m.membership.isActive).map((m) => m.membership.userId) })),
   });
 });
 
 // All reviews I can see: ones I asked for, ones waiting on me, and (admins) everything.
 router.get('/reviews', async (req, res) => {
-  const where = isAdmin(req) ? {} : { OR: [{ requesterId: me(req) }, { reviewers: { some: { userId: me(req) } } }] };
-  const rows = await prisma.productReview.findMany({ where, include: { requester: reviewInclude.requester, reviewers: reviewInclude.reviewers, items: { select: { id: true, version: true, kind: true } } }, orderBy: { updatedAt: 'desc' }, take: 300 });
-  res.json(rows.map((r) => ({ ...shape(r), itemCount: r.items.filter((i) => i.version === r.version).length, isRequester: r.requesterId === me(req), myDecision: r.reviewers.find((x) => x.userId === me(req))?.decision || null })));
+  const teamIds = myTeams(req);
+  const where = isAdmin(req) ? {} : { OR: [{ requesterId: me(req) }, { reviewers: { some: { userId: me(req) } } }, ...(teamIds.length ? [{ ownerTeamId: { in: teamIds } }] : [])] };
+  const rows = await prisma.productReview.findMany({ where, include: { requester: reviewInclude.requester, reviewers: reviewInclude.reviewers, items: { select: { id: true, version: true, kind: true, productName: true } } }, orderBy: { updatedAt: 'desc' }, take: 300 });
+  const names = await teamNames(rows.flatMap((r) => [r.ownerTeamId, r.submitterTeamId]));
+  res.json(rows.map((r) => ({
+    ...shape(r, names), itemCount: r.items.filter((i) => i.version === r.version).length, isRequester: r.requesterId === me(req),
+    forMyTeam: !!r.ownerTeamId && teamIds.includes(r.ownerTeamId), isResponsible: !!r.responsibleId && r.responsibleId === me(req),
+    myDecision: r.reviewers.find((x) => x.userId === me(req))?.decision || null,
+  })));
 });
 
 router.post('/reviews', requirePermission('review.request'), withFiles, async (req, res) => {
@@ -80,24 +115,55 @@ router.post('/reviews', requirePermission('review.request'), withFiles, async (r
     if (dueDate && dueDate < todayUtc()) throw new AppError('The due date cannot be in the past.', 400, 'REVIEW_BAD_DUE');
     const teamIds = jsonList(req.body.teamIds);
     const reviewerIds = await resolveReviewers({ teamIds, userIds: jsonList(req.body.reviewerIds), requesterId: me(req) });
-    if (!reviewerIds.length) throw new AppError('Choose at least one reviewer or team (someone other than you).', 400, 'REVIEW_NO_REVIEWERS');
 
+    // Team ownership: route to one owning team without turning every member into a reviewer; optionally name the responsible person.
+    const ownerTeam = cleanText(req.body.ownerTeamId, 60) ? await activeInternalTeam(cleanText(req.body.ownerTeamId, 60)) : null;
+    const responsibleId = cleanText(req.body.responsibleId, 60) || null;
+    if (responsibleId) await assertResponsible({ userId: responsibleId, ownerTeamId: ownerTeam?.id, requesterId: me(req) });
+    if (!reviewerIds.length && !ownerTeam && !responsibleId) throw new AppError('Choose a team or at least one reviewer (someone other than you).', 400, 'REVIEW_NO_REVIEWERS');
+
+    // Submitter team: one of the requester's own internal teams (picked, or the only one they have).
+    const mine = await myInternalTeamIds(req);
+    let submitterTeamId = cleanText(req.body.submitterTeamId, 60) || null;
+    if (submitterTeamId && !mine.includes(submitterTeamId)) throw new AppError('You can only submit on behalf of a team you belong to.', 400, 'REVIEW_BAD_SUBMITTER_TEAM');
+    if (!submitterTeamId && mine.length === 1) submitterTeamId = mine[0];
+
+    const ticketId = cleanText(req.body.ticketId, 60) || null;
+    const ticket = ticketId ? await assertClientTicket(req, ticketId) : null;
+
+    const slots = [...reviewerIds.map((userId) => ({ userId, assigned: false })), ...(responsibleId && !reviewerIds.includes(responsibleId) ? [{ userId: responsibleId, assigned: true }] : [])];
+    const responsibleUser = responsibleId ? await prisma.user.findUnique({ where: { id: responsibleId }, select: { name: true, email: true } }) : null;
     const review = await prisma.$transaction(async (tx) => {
-      const created = await tx.productReview.create({ data: { title, description: cleanText(req.body.description, 4000) || null, dueDate, requesterId: me(req), teamIds, reviewers: { create: reviewerIds.map((userId) => ({ userId })) } } });
-      await tx.productReviewItem.createMany({ data: await itemRows({ reviewId: created.id, version: 1, addedById: me(req), links, uploaded }) });
-      await tx.productReviewComment.create({ data: { reviewId: created.id, authorId: me(req), kind: 'SYSTEM', body: 'Asked for a review', version: 1 } });
+      const created = await tx.productReview.create({ data: { title, description: cleanText(req.body.description, 4000) || null, dueDate, requesterId: me(req), teamIds, ownerTeamId: ownerTeam?.id || null, submitterTeamId, responsibleId, ticketId: ticket?.id || null, reviewers: { create: slots } } });
+      await tx.productReviewItem.createMany({ data: await itemRows({ reviewId: created.id, version: 1, addedById: me(req), links, uploaded, fileProducts: parseProducts(req.body.fileProducts) }) });
+      await tx.productReviewComment.createMany({ data: eventRows(created.id, me(req), 1, [
+        { kind: 'SYSTEM', body: 'Asked for a review' },
+        ...(ownerTeam ? [{ kind: 'ROUTED', body: `Sent to the ${ownerTeam.name} team` }] : []),
+        ...(responsibleUser ? [{ kind: 'ASSIGNED', body: `${personName(responsibleUser)} is responsible for reviewing` }] : []),
+        ...(ticket ? [{ kind: 'SYSTEM', body: `Linked to client ticket ${ticket.key}` }] : []),
+      ]) });
       return created;
     });
-    const full = await loadReview(review.id, me(req));
-    logActivity({ actorId: me(req), organizationId: null, entityType: 'ProductReview', entityId: review.id, action: 'review.created', summary: `Asked for a review: ${title}` });
-    pingReview({ userIds: reviewerIds, actorId: me(req), review: full, kind: 'request', items: full.items.filter((i) => i.version === 1), title: `Review requested: ${title}`, body: `${req.currentUser.name || req.currentUser.email} asked you to review "${title}".` });
+    const full = await loadReview(review.id, viewerOf(req));
+    const log = (action, summary, metadata) => logActivity({ actorId: me(req), organizationId: null, entityType: 'ProductReview', entityId: review.id, action, summary, metadata });
+    log('review.created', `Asked for a review: ${title}`, { ownerTeamId: ownerTeam?.id || null, submitterTeamId, responsibleId, ticketId: ticket?.id || null });
+    if (ownerTeam) log('review.routed', `Sent to the ${ownerTeam.name} team: ${title}`, { ownerTeamId: ownerTeam.id });
+    if (responsibleId) log('review.assigned', `${personName(responsibleUser)} assigned as responsible reviewer: ${title}`, { responsibleId });
+    const v1 = full.items.filter((i) => i.version === 1);
+    const who = req.currentUser.name || req.currentUser.email;
+    pingReview({ userIds: reviewerIds, actorId: me(req), review: full, kind: 'request', items: v1, title: `Review requested: ${title}`, body: `${who} asked you to review "${title}".` });
+    if (responsibleId && !reviewerIds.includes(responsibleId)) pingReview({ userIds: [responsibleId], actorId: me(req), review: full, kind: 'assigned', items: v1, title: `Review assigned to you: ${title}`, body: `${who} made you the responsible reviewer for "${title}".` });
+    if (ownerTeam && !responsibleId) { // nobody named yet: the team hears it is waiting for someone to pick it up
+      const heard = new Set([...reviewerIds, me(req)]);
+      pingReview({ userIds: (await teamStaffIds(ownerTeam.id)).filter((id) => !heard.has(id)), actorId: me(req), review: full, kind: 'routed', items: v1, title: `Review waiting for the ${ownerTeam.name} team: ${title}`, body: `${who} sent "${title}" to your team. Someone needs to take it.` });
+    }
     res.status(201).json(full);
   } catch (e) { await discardAll(uploaded); throw e; }
 });
 
 router.get('/reviews/:id', async (req, res) => {
   await mustLoad(req, req.params.id);
-  res.json(await loadReview(req.params.id, me(req)));
+  res.json(await loadReview(req.params.id, viewerOf(req)));
 });
 
 // Add more links/files. `newVersion=true` starts a new round: every reviewer's decision resets and they are told.
@@ -112,14 +178,15 @@ router.post('/reviews/:id/items', withFiles, async (req, res) => {
     const version = newVersion ? r.version + 1 : r.version;
     const note = cleanText(req.body.note, 1000);
     await prisma.$transaction(async (tx) => {
-      await tx.productReviewItem.createMany({ data: await itemRows({ reviewId: r.id, version, addedById: me(req), links, uploaded }) });
+      await tx.productReviewItem.createMany({ data: await itemRows({ reviewId: r.id, version, addedById: me(req), links, uploaded, fileProducts: parseProducts(req.body.fileProducts) }) });
       if (newVersion) {
-        await tx.productReview.update({ where: { id: r.id }, data: { version, status: 'IN_REVIEW' } });
+        await tx.productReview.update({ where: { id: r.id }, data: { version, status: 'IN_REVIEW', sharedWithClientAt: null } }); // a new version has to be approved (and shared) again
         await tx.productReviewer.updateMany({ where: { reviewId: r.id }, data: { decision: 'PENDING', decidedAt: null, note: null } });
         await tx.productReviewComment.create({ data: { reviewId: r.id, authorId: me(req), kind: 'VERSION', body: note || `Uploaded version ${version}`, version } });
       }
     });
-    const full = await loadReview(r.id, me(req));
+    const full = await loadReview(r.id, viewerOf(req));
+    rlog(req, r, newVersion ? 'review.version' : 'review.items_added', newVersion ? `Uploaded version ${version}` : 'Added to the review', { version });
     if (newVersion) pingReview({ userIds: r.reviewers.map((x) => x.userId), actorId: me(req), review: full, kind: 'version', note, items: full.items.filter((i) => i.version === version), title: `New version to review: ${r.title}`, body: `Version ${version} is ready. Your earlier decision was reset.` });
     res.status(201).json(full);
   } catch (e) { await discardAll(uploaded); throw e; }
@@ -140,7 +207,8 @@ router.post('/reviews/:id/decision', async (req, res) => {
     prisma.productReviewComment.create({ data: { reviewId: r.id, authorId: me(req), kind: decision === 'APPROVED' ? 'APPROVED' : 'CHANGES', body: note || (decision === 'APPROVED' ? 'Approved' : ''), version: r.version } }),
   ]);
   const change = await refreshStatus(r.id);
-  const full = await loadReview(r.id, me(req));
+  const full = await loadReview(r.id, viewerOf(req));
+  rlog(req, r, decision === 'APPROVED' ? 'review.approved' : 'review.changes_requested', decision === 'APPROVED' ? 'Approved' : 'Asked for changes', { version: r.version });
   const name = req.currentUser.name || req.currentUser.email;
   const kind = decision === 'APPROVED' ? 'approved' : 'changes';
   pingReview({ userIds: [r.requesterId], actorId: me(req), review: full, kind, note, items: [], title: decision === 'APPROVED' ? `${name} approved: ${r.title}` : `${name} asked for changes: ${r.title}`, body: note || (decision === 'APPROVED' ? 'No comments.' : '') });
@@ -153,11 +221,56 @@ router.post('/reviews/:id/comments', async (req, res) => {
   const r = await mustLoad(req, req.params.id);
   const body = cleanText(req.body.body, 4000);
   if (!body) throw new AppError('Write a comment first.', 400);
-  await prisma.productReviewComment.create({ data: { reviewId: r.id, authorId: me(req), kind: 'COMMENT', body, version: r.version } });
-  const full = await loadReview(r.id, me(req));
-  const others = [r.requesterId, ...r.reviewers.map((x) => x.userId)];
-  pingReview({ userIds: others, actorId: me(req), review: full, kind: 'comment', title: `${req.currentUser.name || req.currentUser.email} commented on: ${r.title}`, body: body.slice(0, 200) });
+  if (r.status === 'CANCELLED') throw new AppError('This review was withdrawn.', 409);
+  // Reply: the parent must be a comment/decision of THIS review (never a system row). Very deep threads attach one level up.
+  let parent = null; let parentId = null;
+  const wanted = cleanText(req.body.parentId, 60);
+  if (wanted) {
+    const all = await prisma.productReviewComment.findMany({ where: { reviewId: r.id }, select: { id: true, parentId: true, kind: true, authorId: true } });
+    parent = all.find((c) => c.id === wanted);
+    if (!parent || !REPLYABLE_KINDS.includes(parent.kind)) throw new AppError('You can only reply to a comment on this review.', 400, 'REVIEW_BAD_PARENT');
+    parentId = replyTarget(parent, new Map(all.map((c) => [c.id, c])));
+  }
+  await prisma.productReviewComment.create({ data: { reviewId: r.id, authorId: me(req), kind: 'COMMENT', body, version: r.version, parentId } });
+  const full = await loadReview(r.id, viewerOf(req));
+  rlog(req, r, parent ? 'review.replied' : 'review.commented', parent ? 'Replied on the review' : 'Commented on the review', { version: r.version, parentId });
+  const name = req.currentUser.name || req.currentUser.email;
+  const others = [r.requesterId, ...r.reviewers.map((x) => x.userId), r.responsibleId].filter((id) => id && id !== parent?.authorId);
+  pingReview({ userIds: others, actorId: me(req), review: full, kind: 'comment', title: `${name} ${parent ? 'replied' : 'commented'} on: ${r.title}`, body: body.slice(0, 200) });
+  if (parent) pingReview({ userIds: [parent.authorId], actorId: me(req), review: full, kind: 'comment', title: `${name} replied to your comment on: ${r.title}`, body: body.slice(0, 200) });
   res.status(201).json(full);
+});
+
+// Toggle an emoji reaction on a comment, reply or decision (adds it, or removes it if you already reacted). Same emoji set as chat.
+router.put('/reviews/:id/comments/:commentId/reaction', async (req, res) => {
+  const r = await mustLoad(req, req.params.id);
+  if (r.status === 'CANCELLED') throw new AppError('This review was withdrawn.', 409);
+  const emoji = String(req.body.emoji || '');
+  if (!REACTION_EMOJIS.includes(emoji)) throw new AppError('Pick one of the available reactions.', 400, 'REVIEW_BAD_REACTION');
+  const c = await prisma.productReviewComment.findFirst({ where: { id: req.params.commentId, reviewId: r.id }, select: { id: true, kind: true } });
+  if (!c) throw new AppError('Comment not found', 404);
+  if (!REPLYABLE_KINDS.includes(c.kind)) throw new AppError('You cannot react to system entries.', 409, 'REVIEW_COMMENT_NOT_REACTABLE');
+  const key = { commentId: c.id, userId: me(req), emoji };
+  const had = await prisma.productReviewCommentReaction.findUnique({ where: { commentId_userId_emoji: key } });
+  if (had) await prisma.productReviewCommentReaction.delete({ where: { commentId_userId_emoji: key } });
+  else { try { await prisma.productReviewCommentReaction.create({ data: key }); } catch (e) { if (e?.code !== 'P2002') throw e; } } // a double tap races to the same row: fine
+  const rows = await prisma.productReviewCommentReaction.findMany({ where: { commentId: c.id }, orderBy: { createdAt: 'asc' } });
+  res.json({ id: c.id, reactions: groupReactions(rows) });
+});
+
+// Edit your own comment or reply. The old text is kept in the activity log; the thread shows "edited".
+router.patch('/reviews/:id/comments/:commentId', async (req, res) => {
+  const r = await mustLoad(req, req.params.id);
+  const c = await prisma.productReviewComment.findFirst({ where: { id: req.params.commentId, reviewId: r.id } });
+  if (!c) throw new AppError('Comment not found', 404);
+  if (c.authorId !== me(req)) throw new AppError('You can only edit your own comments.', 403, 'REVIEW_COMMENT_AUTHOR_ONLY');
+  if (!canEditComment(c, me(req), r.status)) throw new AppError(r.status === 'CANCELLED' ? 'This review was withdrawn.' : 'Only comments you wrote can be edited, not decisions or system entries.', 409, 'REVIEW_COMMENT_NOT_EDITABLE');
+  const body = cleanText(req.body.body, 4000);
+  if (!body) throw new AppError('A comment cannot be empty.', 400);
+  if (body === c.body) throw new AppError('Nothing changed.', 400, 'REVIEW_ASSIGN_NOOP');
+  await prisma.productReviewComment.update({ where: { id: c.id }, data: { body, editedAt: new Date() } });
+  rlog(req, r, 'review.comment_edited', 'Edited a comment', { commentId: c.id, previousBody: c.body, previousEditedAt: c.editedAt });
+  res.json(await loadReview(r.id, viewerOf(req)));
 });
 
 // Add reviewers later (people or teams).
@@ -168,12 +281,15 @@ router.post('/reviews/:id/reviewers', async (req, res) => {
   const have = new Set(r.reviewers.map((x) => x.userId));
   const added = (await resolveReviewers({ teamIds, userIds: jsonList(req.body.reviewerIds), requesterId: me(req) })).filter((id) => !have.has(id));
   if (!added.length) throw new AppError('Those people are already reviewers (or nobody was chosen).', 400);
+  const addedUsers = await prisma.user.findMany({ where: { id: { in: added } }, select: { name: true, email: true } });
   await prisma.$transaction([
     prisma.productReviewer.createMany({ data: added.map((userId) => ({ reviewId: r.id, userId })) }),
     prisma.productReview.update({ where: { id: r.id }, data: { teamIds: [...new Set([...r.teamIds, ...teamIds])] } }),
+    prisma.productReviewComment.createMany({ data: eventRows(r.id, me(req), r.version, [{ kind: 'SYSTEM', body: `Added ${added.length > 1 ? `${added.length} reviewers` : 'a reviewer'}: ${addedUsers.map(personName).slice(0, 6).join(', ')}${added.length > 6 ? '…' : ''}` }]) }),
   ]);
   await refreshStatus(r.id);
-  const full = await loadReview(r.id, me(req));
+  rlog(req, r, 'review.reviewers_added', `Added ${added.length} reviewer${added.length > 1 ? 's' : ''}`, { userIds: added });
+  const full = await loadReview(r.id, viewerOf(req));
   pingReview({ userIds: added, actorId: me(req), review: full, kind: 'request', items: full.items.filter((i) => i.version === full.version), title: `Review requested: ${r.title}`, body: `${req.currentUser.name || req.currentUser.email} asked you to review "${r.title}".` });
   res.json(full);
 });
@@ -186,19 +302,20 @@ router.post('/reviews/:id/remind', async (req, res) => {
   const pending = r.reviewers.filter((x) => x.decision === 'PENDING').map((x) => x.userId);
   if (!pending.length) throw new AppError('Everyone has already responded.', 400);
   await prisma.productReview.update({ where: { id: r.id }, data: { lastRemindedAt: new Date() } });
-  const full = await loadReview(r.id, me(req));
+  const full = await loadReview(r.id, viewerOf(req));
   pingReview({ userIds: pending, actorId: me(req), review: full, kind: 'nudge', items: full.items.filter((i) => i.version === full.version), title: `Reminder: please review ${r.title}`, body: 'Your review is still pending.' });
   res.json({ reminded: pending.length });
 });
 
 router.post('/reviews/:id/withdraw', async (req, res) => {
   const r = await mustLoad(req, req.params.id, { requester: true });
-  if (r.status === 'CANCELLED') return res.json(await loadReview(r.id, me(req)));
+  if (r.status === 'CANCELLED') return res.json(await loadReview(r.id, viewerOf(req)));
   await prisma.$transaction([
     prisma.productReview.update({ where: { id: r.id }, data: { status: 'CANCELLED' } }),
     prisma.productReviewComment.create({ data: { reviewId: r.id, authorId: me(req), kind: 'SYSTEM', body: 'Withdrew this review', version: r.version } }),
   ]);
-  res.json(await loadReview(r.id, me(req)));
+  rlog(req, r, 'review.withdrawn', 'Withdrew the review');
+  res.json(await loadReview(r.id, viewerOf(req)));
 });
 
 // Reopen a withdrawn review (back to in-review with the current decisions recalculated).
@@ -207,7 +324,98 @@ router.post('/reviews/:id/reopen', async (req, res) => {
   if (r.status !== 'CANCELLED') throw new AppError('This review is not withdrawn.', 409);
   await prisma.productReview.update({ where: { id: r.id }, data: { status: computeStatus(r.reviewers.map((x) => x.decision), 'IN_REVIEW') } });
   await prisma.productReviewComment.create({ data: { reviewId: r.id, authorId: me(req), kind: 'SYSTEM', body: 'Reopened this review', version: r.version } });
-  res.json(await loadReview(r.id, me(req)));
+  rlog(req, r, 'review.reopened', 'Reopened the review');
+  res.json(await loadReview(r.id, viewerOf(req)));
+});
+
+// Route to a team and/or name the responsible reviewer. Nothing is deleted: every change adds a timeline row and an activity entry.
+// Who: the requester, admins and people in the owning team. A team member picks (or takes) the reviewer from the team without every member becoming a reviewer.
+router.post('/reviews/:id/assign', async (req, res) => {
+  const r = await mustLoad(req, req.params.id);
+  if (r.status === 'CANCELLED') throw new AppError('This review was withdrawn.', 409);
+  const who = { userId: me(req), isAdmin: isAdmin(req), myTeamIds: myTeams(req) };
+  if (!canAssignReview(r, who)) throw new AppError('Only the requester, an admin or someone in the owning team can assign this review.', 403, 'REVIEW_ASSIGN_FORBIDDEN');
+
+  const hasTeam = Object.prototype.hasOwnProperty.call(req.body, 'ownerTeamId');
+  const hasResp = Object.prototype.hasOwnProperty.call(req.body, 'responsibleId');
+  const nextTeamId = hasTeam ? cleanText(req.body.ownerTeamId, 60) || null : r.ownerTeamId;
+  const teamChanged = nextTeamId !== r.ownerTeamId;
+  if (teamChanged && !nextTeamId && !canClearTeam(r, who)) throw new AppError('Only the requester or an admin can take the team off a review. Send it to another team instead.', 403, 'REVIEW_TEAM_CLEAR_FORBIDDEN');
+  const nextTeam = nextTeamId ? await activeInternalTeam(nextTeamId) : null;
+  // A new team starts with nobody responsible unless one is named in the same request.
+  const nextRespId = hasResp ? cleanText(req.body.responsibleId, 60) || null : (teamChanged ? null : r.responsibleId);
+  if (nextTeamId === r.ownerTeamId && nextRespId === r.responsibleId) throw new AppError('Nothing to change.', 400, 'REVIEW_ASSIGN_NOOP');
+  const nextResp = nextRespId ? await assertResponsible({ userId: nextRespId, ownerTeamId: nextTeamId, requesterId: r.requesterId }) : null;
+
+  const oldSlot = r.responsibleId ? r.reviewers.find((x) => x.userId === r.responsibleId) : null;
+  const respChanged = nextRespId !== r.responsibleId;
+  // The previous responsible reviewer's slot goes only if they never decided and were not picked as an individual reviewer. A recorded decision stays.
+  const dropOld = respChanged && oldSlot && oldSlot.assigned && oldSlot.decision === 'PENDING';
+  const keepsSlot = (id) => r.reviewers.some((x) => x.userId === id && !(dropOld && x.userId === r.responsibleId));
+  const remaining = r.reviewers.filter((x) => !(dropOld && x.userId === r.responsibleId)).length + (nextRespId && !keepsSlot(nextRespId) ? 1 : 0);
+  if (!remaining && !nextTeamId) throw new AppError('A review needs a team or at least one reviewer.', 400, 'REVIEW_NO_REVIEWERS');
+
+  const oldResp = r.responsibleId ? await prisma.user.findUnique({ where: { id: r.responsibleId }, select: { id: true, name: true, email: true } }) : null;
+  const oldTeam = r.ownerTeamId ? (await teamNames([r.ownerTeamId]))[r.ownerTeamId] : null;
+  const events = [];
+  if (teamChanged) events.push({ kind: 'ROUTED', body: nextTeam ? (oldTeam ? `Moved from the ${oldTeam.name} team to the ${nextTeam.name} team` : `Sent to the ${nextTeam.name} team`) : `Taken off the ${oldTeam?.name || ''} team`.replace('  ', ' ') });
+  if (respChanged) events.push({ kind: oldResp ? 'REASSIGNED' : 'ASSIGNED', body: nextResp ? (oldResp ? `Reassigned from ${personName(oldResp)} to ${personName(nextResp)}` : `${personName(nextResp)} is responsible for reviewing`) : `${personName(oldResp)} is no longer responsible` });
+
+  await prisma.$transaction(async (tx) => {
+    if (dropOld) await tx.productReviewer.delete({ where: { reviewId_userId: { reviewId: r.id, userId: r.responsibleId } } });
+    if (nextRespId && !r.reviewers.some((x) => x.userId === nextRespId)) await tx.productReviewer.create({ data: { reviewId: r.id, userId: nextRespId, assigned: true } });
+    await tx.productReview.update({ where: { id: r.id }, data: { ownerTeamId: nextTeamId, responsibleId: nextRespId } });
+    await tx.productReviewComment.createMany({ data: eventRows(r.id, me(req), r.version, events) });
+  });
+  await refreshStatus(r.id);
+  const full = await loadReview(r.id, viewerOf(req));
+  if (teamChanged) rlog(req, r, 'review.routed', nextTeam ? `Sent to the ${nextTeam.name} team` : 'Taken off its team', { from: r.ownerTeamId, to: nextTeamId });
+  if (respChanged) rlog(req, r, oldResp ? 'review.reassigned' : 'review.assigned', nextResp ? `${personName(nextResp)} is now responsible` : 'Responsible reviewer removed', { from: r.responsibleId, to: nextRespId });
+
+  const actor = req.currentUser.name || req.currentUser.email;
+  const items = full.items.filter((i) => i.version === full.version);
+  if (nextResp) pingReview({ userIds: [nextResp.id], actorId: me(req), review: full, kind: 'assigned', items, title: `Review assigned to you: ${r.title}`, body: `${actor} made you the responsible reviewer for "${r.title}".` });
+  else if (teamChanged && nextTeam) { // moved to a team with nobody named yet: the team hears it needs someone
+    pingReview({ userIds: await teamStaffIds(nextTeam.id), actorId: me(req), review: full, kind: 'routed', items, title: `Review waiting for the ${nextTeam.name} team: ${r.title}`, body: `${actor} sent "${r.title}" to your team. Someone needs to take it.` });
+  }
+  if (respChanged && oldResp) pingReview({ userIds: [oldResp.id], actorId: me(req), review: full, kind: 'comment', title: `You are no longer responsible for: ${r.title}`, body: nextResp ? `${actor} reassigned it to ${personName(nextResp)}.` : `${actor} removed the responsible reviewer.` });
+  pingReview({ userIds: [r.requesterId], actorId: me(req), review: full, kind: 'comment', title: `Review ${nextResp ? 'assigned' : 'routed'}: ${r.title}`, body: events.map((e) => e.body).join('. ') });
+  res.json(full);
+});
+
+// Link (or unlink) the one client ticket this review is shared through. The ticket's own access rules decide who can pick it.
+router.post('/reviews/:id/ticket', async (req, res) => {
+  const r = await mustLoad(req, req.params.id);
+  if (!(isAdmin(req) || r.requesterId === me(req))) throw new AppError('Only the requester or an admin can link a client ticket.', 403, 'REVIEW_REQUESTER_ONLY');
+  if (r.status === 'CANCELLED') throw new AppError('This review was withdrawn.', 409);
+  const ticketId = cleanText(req.body.ticketId, 60) || null;
+  if (ticketId === r.ticketId) throw new AppError('Nothing to change.', 400, 'REVIEW_ASSIGN_NOOP');
+  const ticket = ticketId ? await assertClientTicket(req, ticketId) : null;
+  await prisma.$transaction([
+    prisma.productReview.update({ where: { id: r.id }, data: { ticketId: ticket?.id || null, sharedWithClientAt: null } }),
+    prisma.productReviewComment.createMany({ data: eventRows(r.id, me(req), r.version, [{ kind: 'SYSTEM', body: ticket ? `Linked to client ticket ${ticket.key}` : 'Unlinked the client ticket' }]) }),
+  ]);
+  rlog(req, r, ticket ? 'review.ticket_linked' : 'review.ticket_unlinked', ticket ? `Linked to client ticket ${ticket.key}` : 'Unlinked the client ticket', { ticketId });
+  res.json(await loadReview(r.id, viewerOf(req)));
+});
+
+// Share an approved review with the client by posting a CLIENT-visible comment on the linked ticket, through the ticket's own comment rules.
+// The review's own conversation, notes and files stay internal: only the text sent here reaches the client.
+router.post('/reviews/:id/share-client', async (req, res) => {
+  const r = await mustLoad(req, req.params.id);
+  if (!(isAdmin(req) || r.requesterId === me(req) || r.responsibleId === me(req))) throw new AppError('Only the requester, the responsible reviewer or an admin can share this with the client.', 403, 'REVIEW_SHARE_FORBIDDEN');
+  const ticket = await linkedTicket(r.ticketId);
+  const check = canShareWithClient({ status: r.status, ticket });
+  if (!check.ok) throw new AppError(check.reason, 409, 'REVIEW_NOT_SHAREABLE');
+  const items = await prisma.productReviewItem.findMany({ where: { reviewId: r.id, version: r.version }, orderBy: { createdAt: 'asc' } });
+  const note = cleanText(req.body.body, 4000) || clientShareBody({ title: r.title, version: r.version, products: distinctProducts(items), links: items.filter((i) => i.kind === 'LINK') });
+  await addTicketComment(ctxOf(req), ticket.id, { body: note, visibility: 'CLIENT' }); // same access + notification path as any ticket comment; throws if this person cannot open the ticket
+  await prisma.$transaction([
+    prisma.productReview.update({ where: { id: r.id }, data: { sharedWithClientAt: new Date() } }),
+    prisma.productReviewComment.createMany({ data: eventRows(r.id, me(req), r.version, [{ kind: 'CLIENT_SHARED', body: `Shared with the client on ${ticket.key} (${ticket.organization?.name || 'client'})` }]) }),
+  ]);
+  rlog(req, r, 'review.shared_with_client', `Shared with the client on ${ticket.key}`, { ticketId: ticket.id, version: r.version });
+  res.json(await loadReview(r.id, viewerOf(req)));
 });
 
 // Open or download a file. ?inline=1 shows images/PDFs in the browser instead of downloading.

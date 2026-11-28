@@ -717,6 +717,11 @@ model ProductReview {
   requesterId String
   teamIds String[] @default([]) // the review teams chosen (display only: their people became reviewers)
   lastRemindedAt DateTime?
+  ownerTeamId String? // team the review is routed to: its people can see it and pick the responsible reviewer
+  submitterTeamId String? // the requester's team when they submitted
+  responsibleId String? // the one reviewer currently responsible (also holds a ProductReviewer slot)
+  ticketId String? // optional client ticket: the only way a review is shared with a client (through that ticket's own permissions)
+  sharedWithClientAt DateTime?
   requester User @relation("ReviewRequester", fields:[requesterId], references:[id], onDelete:Cascade)
   items ProductReviewItem[]
   reviewers ProductReviewer[]
@@ -725,12 +730,15 @@ model ProductReview {
   updatedAt DateTime @updatedAt
   @@index([requesterId, createdAt])
   @@index([status, dueDate])
+  @@index([ownerTeamId, status])
+  @@index([responsibleId])
 }
 model ProductReviewItem {
   id String @id @default(cuid())
   reviewId String
   version Int @default(1)
   kind String // LINK | FILE
+  productName String? // which product this link/file is about (groups a submission by product)
   title String
   url String?
   originalName String?
@@ -749,6 +757,7 @@ model ProductReviewer {
   decision ReviewDecision @default(PENDING)
   note String?
   decidedAt DateTime?
+  assigned Boolean @default(false) // slot created by assigning a responsible reviewer (not picked as an individual reviewer)
   review ProductReview @relation(fields:[reviewId], references:[id], onDelete:Cascade)
   user User @relation(fields:[userId], references:[id], onDelete:Cascade)
   createdAt DateTime @default(now())
@@ -759,11 +768,25 @@ model ProductReviewComment {
   id String @id @default(cuid())
   reviewId String
   authorId String
-  kind String @default("COMMENT") // COMMENT | APPROVED | CHANGES | VERSION | SYSTEM
+  kind String @default("COMMENT") // COMMENT | APPROVED | CHANGES | VERSION | SYSTEM | ROUTED | ASSIGNED | REASSIGNED | CLIENT_SHARED
   body String
   version Int @default(1)
+  parentId String? // the comment this one replies to (threads); null = top level
+  editedAt DateTime? // set when the author edits their comment; the previous text is kept in the activity log
+  reactions ProductReviewCommentReaction[]
   review ProductReview @relation(fields:[reviewId], references:[id], onDelete:Cascade)
   author User @relation(fields:[authorId], references:[id], onDelete:Cascade)
   createdAt DateTime @default(now())
   @@index([reviewId, createdAt])
+  @@index([reviewId, parentId])
+}
+// An emoji reaction on a review comment (one row per person + emoji; toggling removes it). Same idea as ChatReaction.
+model ProductReviewCommentReaction {
+  commentId String
+  userId String
+  emoji String
+  createdAt DateTime @default(now())
+  comment ProductReviewComment @relation(fields:[commentId], references:[id], onDelete:Cascade)
+  @@id([commentId, userId, emoji])
+  @@index([commentId])
 }

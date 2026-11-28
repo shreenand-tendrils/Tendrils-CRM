@@ -133,6 +133,8 @@ export function sendReviewEmail({ to, name, kind, review, items = [], note, acto
     changes: [`Changes requested: ${review.title}`, `${who} asked for changes`],
     reminder: [`Review reminder: ${review.title}`, review.dueDate && new Date(review.dueDate) < new Date() ? 'This review is overdue and still waiting for you' : 'This review is due soon and still waiting for you'],
     nudge: [`Reminder: please review ${review.title}`, `${who} sent a reminder`],
+    assigned: [`Review assigned to you: ${review.title}`, `${who} made you the responsible reviewer`],
+    routed: [`Review waiting for your team: ${review.title}`, `${who} sent this to your team and it still needs a reviewer`],
   }[kind] || [`Review: ${review.title}`, 'There is an update on this review'];
   const rows = items.slice(0, 12).map((i) => i.kind === 'LINK'
     ? `<li style="margin:3px 0"><a href="${esc(i.url)}">${esc(i.title || i.url)}</a></li>`
