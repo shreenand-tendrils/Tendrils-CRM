@@ -319,11 +319,29 @@ model Comment {
   authorId String
   ticketId String?
   taskId String?
+  parentId String? // the comment this one replies to (Reddit-style threads); null = top level
+  editedAt DateTime? // set when the author edits the comment; the previous text is kept in the ticket history
   author User @relation(fields:[authorId],references:[id],onDelete:Cascade)
   ticket Ticket? @relation(fields:[ticketId],references:[id],onDelete:Cascade)
   task Task? @relation(fields:[taskId],references:[id],onDelete:Cascade)
+  parent Comment? @relation("CommentReplies",fields:[parentId],references:[id],onDelete:SetNull)
+  replies Comment[] @relation("CommentReplies")
+  reactions CommentReaction[]
   attachments Attachment[]
   createdAt DateTime @default(now())
+  @@index([ticketId,createdAt])
+  @@index([taskId,createdAt])
+  @@index([parentId])
+}
+// An emoji reaction on a ticket or task comment (one row per person + emoji; toggling removes it). Same idea as ChatReaction.
+model CommentReaction {
+  commentId String
+  userId String
+  emoji String
+  createdAt DateTime @default(now())
+  comment Comment @relation(fields:[commentId],references:[id],onDelete:Cascade)
+  @@id([commentId,userId,emoji])
+  @@index([commentId])
 }
 model Attachment {
   id String @id @default(cuid())

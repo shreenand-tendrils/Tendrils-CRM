@@ -260,3 +260,56 @@ i.ok { background: #22a06b; } i.chg { background: #f0a22e; }
 @keyframes rv-pop-in { from { opacity: 0; transform: translateY(4px) scale(.96); } to { opacity: 1; transform: none; } }
 @media (max-width: 720px) { .rv-picker { flex-wrap: wrap; width: 148px; } .rv-picker button { width: 36px; height: 36px; } }
 @media (prefers-reduced-motion: reduce) { .rv-react span, .rv-picker { animation: none; } .rv-react, .rv-picker button { transition: none; } }
+
+/* ---- 4.9.51 polish: calmer list, steadier detail, phone-friendly (additive overrides) ---- */
+.rv-page { min-width: 0; }
+.rv-list, .rv-main, .rv-detail, .rv-sec, .rv-row { min-width: 0; }
+.rv-tabs { overflow-x: auto; scrollbar-width: none; }
+.rv-tabs::-webkit-scrollbar { display: none; }
+.rv-tabs button { flex: 1 0 auto; }
+.rv-row { gap: 7px; border-left: 3px solid transparent; }
+.rv-row:has(.rv-status.ok) { border-left-color: #22a06b; }
+.rv-row:has(.rv-status.chg) { border-left-color: #f0a22e; }
+.rv-row:has(.rv-status.in) { border-left-color: #2456c9; }
+.rv-row-top b { display: -webkit-box; -webkit-line-clamp: 2; -webkit-box-orient: vertical; overflow: hidden; }
+.rv-row:focus-visible, .rv-tabs button:focus-visible, .rv-back:focus-visible { outline: 2px solid var(--color-brand); outline-offset: 2px; }
+.rv-d-head { align-items: flex-start; }
+.rv-detail { scroll-margin-top: 56px; }
+.rv-sec h3 { flex-wrap: wrap; }
+.rv-comment { align-items: flex-end; }
+.rv-comment textarea { flex: 1; min-width: 0; min-height: 44px; max-height: 160px; resize: vertical; }
+.rv-comment .primary { min-height: 44px; }
+.rv-log-body, .rv-desc, .rv-r-main, .rv-client-line { overflow-wrap: anywhere; }
+.rv-reply-form textarea { width: 100%; }
+
+@media (max-width: 720px) {
+  .rv-page { height: calc(100dvh - 130px); }
+  .rv-list-head { padding: 12px 12px 6px; }
+  .rv-search.wide { margin: 0 12px 8px; }
+  .rv-filters { padding: 0 12px 8px; display: grid; grid-template-columns: 1fr 1fr; }
+  .rv-filters select { flex: none; min-height: 40px; font-size: 14px; }
+  .rv-clear { grid-column: 1 / -1; justify-self: end; min-height: 36px; }
+  .rv-rows { padding: 4px 10px calc(14px + env(safe-area-inset-bottom, 0px)); }
+  .rv-row { padding: 12px; }
+  .rv-back { position: sticky; top: 0; z-index: 5; display: flex; align-items: center; width: 100%; margin: 0; padding: 12px 14px; min-height: 48px; text-align: left; background: rgba(255,255,255,.96); border-bottom: 1px solid var(--color-line); }
+  .rv-detail { padding: 14px 12px calc(32px + env(safe-area-inset-bottom, 0px)); gap: 14px; }
+  .rv-d-title h2 { font-size: 19px; }
+  .rv-d-actions { width: 100%; } .rv-d-actions .btn-soft { flex: 1; min-height: 40px; justify-content: center; }
+  .rv-sec { padding: 12px; border-radius: 12px; }
+  .rv-sec-head { align-items: flex-start; }
+  .rv-sec-head > .btn-soft, .rv-sec-head > .rv-seg { width: 100%; }
+  .rv-seg button { flex: 1; min-height: 36px; }
+  .rv-own > div { padding: 10px 12px; }
+  .rv-own .rv-own-actions { justify-content: stretch; } .rv-own .rv-own-actions .btn-soft { flex: 1; min-height: 40px; justify-content: center; }
+  .rv-item-actions .btn-soft { flex: 1; min-height: 40px; justify-content: center; }
+  .rv-decide-btns > button { flex: 1 1 100%; min-height: 46px; }
+  .rv-add-foot { flex-wrap: wrap; } .rv-add-foot > button { flex: 1; min-height: 42px; }
+  .rv-threads { max-height: none; overflow: visible; }
+  .rv-hist { max-height: none; }
+  .rv-node-actions button { min-height: 36px; padding: 0 10px; }
+  .rv-react { min-height: 32px; }
+  .rv-reviewers li { flex-wrap: wrap; }
+  .rv-new-foot { flex-direction: column; align-items: stretch; } .rv-new-foot div { width: 100%; } .rv-new-foot div > button { flex: 1; min-height: 44px; }
+  .rv-comment { position: sticky; bottom: 0; padding: 8px 0 calc(8px + env(safe-area-inset-bottom, 0px)); background: linear-gradient(180deg, rgba(255,255,255,0), #fff 28%); }
+}
+@media (min-width: 721px) and (max-width: 1020px) { .rv-page { grid-template-columns: 320px minmax(0, 1fr); } .rv-detail { padding: 18px 20px 32px; } }

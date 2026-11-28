@@ -14,6 +14,7 @@ import { assigneesOutsideTeams } from './ticketRouting.js';
 import { resolveAssignees, taskCommentRecipients, canApproveTask, taskReviewerTeamIds, reviewAuthorityOf, canFinishTask, REVIEW_HINT, recordClientReviewRequest } from './review.js';
 import { AppError } from '../errors/AppError.js';
 import { attachToComment, withFiles } from './commentFiles.js';
+import { reactionInclude, shapeComment, canEditThreadComment, resolveParent, toggleCommentReaction } from './commentThreads.js';
 import { discard, storagePath } from './storage.js';
 
 const userSelect = { id: true, name: true, email: true, image: true };
@@ -340,20 +341,50 @@ async function loadTask(ctx, id) {
 
 export async function listTaskComments(ctx, taskId) {
   const t = await loadTask(ctx, taskId);
-  return prisma.comment.findMany({ where: { taskId: t.id }, orderBy: { createdAt: 'asc' }, include: { ...authorSelect, ...withFiles }, take: 500 });
+  const rows = await prisma.comment.findMany({ where: { taskId: t.id }, orderBy: { createdAt: 'asc' }, include: { ...authorSelect, ...withFiles, ...reactionInclude }, take: 500 });
+  return rows.map(shapeComment); // replies point at their parent with parentId; reactions are grouped per emoji
 }
 
 export async function addTaskComment(ctx, taskId, input) {
   const t = await loadTask(ctx, taskId);
-  const { body, attachmentIds = [] } = input;
-  let c = await prisma.comment.create({ data: { body, visibility: 'INTERNAL', taskId: t.id, authorId: ctx.currentUser.id }, include: authorSelect });
+  const { body, attachmentIds = [], parentId: wantedParent } = input;
+  let parent = null; let parentId = null; // a reply: the parent must be a comment on this task
+  if (wantedParent) ({ parent, parentId } = await resolveParent(prisma, { where: { taskId: t.id }, parentId: wantedParent }));
+  let c = await prisma.comment.create({ data: { body, visibility: 'INTERNAL', taskId: t.id, authorId: ctx.currentUser.id, parentId }, include: authorSelect });
   const linked = await attachToComment(prisma, { commentId: c.id, body, attachmentIds, where: { taskId: t.id }, userId: ctx.currentUser.id });
   c = linked ? await prisma.comment.findUnique({ where: { id: c.id }, include: { ...authorSelect, ...withFiles } }) : { ...c, attachments: [] };
-  await logActivity({ actorId: ctx.currentUser.id, organizationId: t.organizationId, entityType: 'task', entityId: t.id, action: 'commented', summary: `Comment added to task ${t.title}` });
+  c = { ...c, reactions: [] };
+  await logActivity({ actorId: ctx.currentUser.id, organizationId: t.organizationId, entityType: 'task', entityId: t.id, action: 'commented', summary: `${parent ? 'Reply' : 'Comment'} added to task ${t.title}` });
   const earlier = await prisma.comment.findMany({ where: { taskId: t.id }, select: { authorId: true }, distinct: ['authorId'] });
-  const toIds = [...new Set([...taskCommentRecipients(t, ctx.currentUser.id), ...earlier.map((e) => e.authorId)])].filter((id) => id !== ctx.currentUser.id);
-  await notifyPeople({ userIds: toIds, actorId: ctx.currentUser.id, type: 'COMMENT', title: `New comment on task: ${t.title}`, body: `${ctx.currentUser.name || ctx.currentUser.email} commented on the task "${t.title}":\n"${(body || `Sent ${linked} file${linked === 1 ? '' : 's'}`).slice(0, 200)}"`, href: link(t) });
+  const replyTo = parent && parent.authorId !== ctx.currentUser.id ? parent.authorId : null; // told once, with its own subject
+  const toIds = [...new Set([...taskCommentRecipients(t, ctx.currentUser.id), ...earlier.map((e) => e.authorId)])].filter((id) => id !== ctx.currentUser.id && id !== replyTo);
+  const said = `${ctx.currentUser.name || ctx.currentUser.email} commented on the task "${t.title}":\n"${(body || `Sent ${linked} file${linked === 1 ? '' : 's'}`).slice(0, 200)}"`;
+  await notifyPeople({ userIds: toIds, actorId: ctx.currentUser.id, type: 'COMMENT', title: `New comment on task: ${t.title}`, body: said, href: link(t) });
+  if (replyTo) await notifyPeople({ userIds: [replyTo], actorId: ctx.currentUser.id, type: 'COMMENT', title: `${ctx.currentUser.name || ctx.currentUser.email} replied to your comment on task: ${t.title}`, body: said, href: link(t) });
   return c;
+}
+
+/** Edit your own task comment or reply. The old text is kept in the activity log; the thread shows "edited". */
+export async function editTaskComment(ctx, taskId, commentId, input) {
+  const t = await loadTask(ctx, taskId);
+  const c = await prisma.comment.findFirst({ where: { id: commentId, taskId: t.id }, include: withFiles });
+  if (!c) throw new AppError('Comment not found', 404);
+  if (!canEditThreadComment(c, ctx.currentUser.id)) throw new AppError('You can only edit your own comments.', 403, 'COMMENT_AUTHOR_ONLY');
+  const body = input.body;
+  if (!body && !(c.attachments || []).length) throw new AppError('A comment cannot be empty.', 400, 'COMMENT_EMPTY');
+  if (body === c.body) throw new AppError('Nothing changed.', 400, 'COMMENT_UNCHANGED');
+  await attachToComment(prisma, { commentId: c.id, body, attachmentIds: [], where: { taskId: t.id }, userId: ctx.currentUser.id }); // a screenshot pasted while editing
+  const updated = await prisma.comment.update({ where: { id: c.id }, data: { body, editedAt: new Date() }, include: { ...authorSelect, ...withFiles, ...reactionInclude } });
+  await logActivity({ actorId: ctx.currentUser.id, organizationId: t.organizationId, entityType: 'task', entityId: t.id, action: 'comment_edited', summary: `Comment edited on task ${t.title}`, metadata: { commentId: c.id, previousBody: c.body } });
+  return shapeComment(updated);
+}
+
+/** Add or take back my emoji on a task comment or reply. Returns that comment's grouped reactions. */
+export async function toggleTaskCommentReaction(ctx, taskId, commentId, emoji) {
+  const t = await loadTask(ctx, taskId);
+  const c = await prisma.comment.findFirst({ where: { id: commentId, taskId: t.id }, select: { id: true } });
+  if (!c) throw new AppError('Comment not found', 404);
+  return toggleCommentReaction(prisma, { commentId: c.id, userId: ctx.currentUser.id, emoji });
 }
 
 export async function deleteTaskComment(ctx, taskId, commentId) {

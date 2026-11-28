@@ -28,7 +28,8 @@ export function describeEvent(e) {
     case "PROJECT": return e.toLabel ? `linked the ticket to project ${e.toLabel}` : "unlinked the ticket from its project";
     case "TASK_REVIEW": return e.toValue === "REQUESTED" ? `submitted “${e.toLabel || "a task"}” for review` : e.toValue === "APPROVED" ? `approved “${e.toLabel || "a task"}”` : `asked for changes on “${e.toLabel || "a task"}”${e.note ? `: ${e.note}` : ""}`;
     case "TASK": return `added linked task “${e.toLabel || "task"}”`;
-    case "COMMENT": return e.clientVisible ? "commented" : "added an internal note";
+    case "COMMENT": return e.fromValue ? (e.clientVisible ? "replied to a comment" : "replied to an internal note") : e.clientVisible ? "commented" : "added an internal note";
+    case "COMMENT_EDITED": return e.clientVisible ? "edited a comment" : "edited an internal note";
     case "ATTACHMENT": return `attached ${e.toLabel || "a file"}`;
     case "ATTACHMENT_REMOVED": return `deleted ${e.fromLabel || "a file"}`;
     default: return pretty(e.type);

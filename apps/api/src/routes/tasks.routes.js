@@ -1,8 +1,8 @@
 import { Router } from 'express';
 import { requirePermission, ctxOf } from '../middleware/index.js';
-import { listTasks, createTask, patchTask, listTaskComments, addTaskComment, deleteTaskComment, listTaskAttachments } from '../services/index.js';
+import { listTasks, createTask, patchTask, listTaskComments, addTaskComment, editTaskComment, toggleTaskCommentReaction, deleteTaskComment, listTaskAttachments } from '../services/index.js';
 import { parseBody } from '../validators/validate.js';
-import { taskCreate, taskUpdate, commentCreate } from '../validators/schemas.js';
+import { taskCreate, taskUpdate, commentCreate, commentEdit, chatReactionSet } from '../validators/schemas.js';
 
 const router = Router();
 
@@ -25,6 +25,15 @@ router.get('/tasks/:id/comments', async (req, res) => {
 router.post('/tasks/:id/comments', requirePermission('ticket.comment_internal'), async (req, res) => {
   const c = await addTaskComment(ctxOf(req), req.params.id, parseBody(commentCreate, req.body));
   res.status(201).json(c);
+});
+
+// Edit your own comment or reply; react to any comment with the same emoji set as chat.
+router.patch('/tasks/:id/comments/:commentId', async (req, res) => {
+  res.json(await editTaskComment(ctxOf(req), req.params.id, req.params.commentId, parseBody(commentEdit, req.body)));
+});
+
+router.put('/tasks/:id/comments/:commentId/reaction', requirePermission('ticket.comment_internal'), async (req, res) => {
+  res.json(await toggleTaskCommentReaction(ctxOf(req), req.params.id, req.params.commentId, parseBody(chatReactionSet, req.body).emoji));
 });
 
 router.delete('/tasks/:id/comments/:commentId', async (req, res) => {

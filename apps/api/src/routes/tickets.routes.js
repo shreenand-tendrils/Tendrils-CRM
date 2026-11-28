@@ -1,8 +1,8 @@
 import { Router } from 'express';
 import { requirePermission, ctxOf } from '../middleware/index.js';
-import { listTickets, createTicket, patchTicket, getTicketHistory, listTicketComments, deleteTicket, listTicketTasks, reviewTicketTask, listTicketAttachments, addTicketComment, ticketAccessModes } from '../services/index.js';
+import { listTickets, createTicket, patchTicket, getTicketHistory, listTicketComments, deleteTicket, listTicketTasks, reviewTicketTask, listTicketAttachments, addTicketComment, editTicketComment, toggleTicketCommentReaction, ticketAccessModes } from '../services/index.js';
 import { parseBody } from '../validators/validate.js';
-import { ticketCreate, ticketUpdate, commentCreate, taskClientReview } from '../validators/schemas.js';
+import { ticketCreate, ticketUpdate, commentCreate, commentEdit, chatReactionSet, taskClientReview } from '../validators/schemas.js';
 
 const router = Router();
 
@@ -52,6 +52,15 @@ router.get('/tickets/:id/attachments', async (req, res) => {
 router.post('/tickets/:id/comments', async (req, res) => {
   const c = await addTicketComment(ctxOf(req), req.params.id, parseBody(commentCreate, req.body));
   res.status(201).json(c);
+});
+
+// Edit your own comment or reply (the old text stays in the ticket history), and react to any comment you can see.
+router.patch('/tickets/:id/comments/:commentId', async (req, res) => {
+  res.json(await editTicketComment(ctxOf(req), req.params.id, req.params.commentId, parseBody(commentEdit, req.body)));
+});
+
+router.put('/tickets/:id/comments/:commentId/reaction', async (req, res) => {
+  res.json(await toggleTicketCommentReaction(ctxOf(req), req.params.id, req.params.commentId, parseBody(chatReactionSet, req.body).emoji));
 });
 
 export default router;

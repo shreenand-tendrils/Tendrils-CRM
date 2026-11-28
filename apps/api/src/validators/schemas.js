@@ -126,7 +126,14 @@ export const commentCreate = z.object({
   visibility: en(Visibility).default('CLIENT'),
   attachmentIds: z.array(z.string().min(1).max(64)).max(12).optional(), // files uploaded for this comment (see POST /files with inline=1)
   mentionIds: z.array(id).max(10).optional(),
+  parentId: id.optional(), // set when this is a reply to another comment (Reddit-style thread)
 }).refine((v) => v.body.length > 0 || (v.attachmentIds || []).length > 0, { message: 'Write something or attach a file', path: ['body'] });
+
+// Edit your own comment or reply: new text (and any new @mentions). Files sent with the comment stay as they are.
+export const commentEdit = z.object({
+  body: z.string().trim().max(10000).default(''),
+  mentionIds: z.array(id).max(10).optional(),
+});
 
 export const teamCreate = z.object({
   name: z.string().trim().min(2).max(120),

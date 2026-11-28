@@ -10,6 +10,7 @@ import { canViewTicket, ticketEditScope, TICKET_FIELDS, clientStatusChangeAllowe
 import { logActivity } from './activity.js';
 import { notifyAssignment, notifyCollaborators } from './assignment.service.js';
 import { attachToComment, withFiles } from './commentFiles.js';
+import { reactionInclude, shapeComment, canEditThreadComment, replyVisibility, resolveParent, toggleCommentReaction, newMentions } from './commentThreads.js';
 import { notifyPeople, notifyTeams, findTriagers, findTeamManagers } from './notify.service.js';
 import { assertDueNotPast, assertAssignable, assertAssignees, assertProjectInOrg, assertInternalTeam, loadTeamMemberIds } from './guards.js';
 import { syncTaskFromTicket, syncCollaboratorsToTask, assertTicketWorkComplete } from './ticketTask.service.js';
@@ -411,10 +412,11 @@ export async function getTicketHistory(ctx, id) {
 
 export async function listTicketComments(ctx, id) {
   const t = await loadVisibleTicket(ctx, id);
-  return prisma.comment.findMany({
+  const rows = await prisma.comment.findMany({
     where: { ticketId: t.id, ...(ctx.can('ticket.view_internal') ? {} : { visibility: 'CLIENT' }) },
-    orderBy: { createdAt: 'asc' }, include: { ...authorSelect, ...withFiles },
+    orderBy: { createdAt: 'asc' }, include: { ...authorSelect, ...withFiles, ...reactionInclude },
   });
+  return rows.map(shapeComment); // replies point at their parent with parentId; reactions are grouped per emoji
 }
 
 // Delete a ticket raised by mistake. Managers/admins: any visible ticket. The requester: only while it is still untouched.
@@ -462,18 +464,47 @@ export async function listTicketAttachments(ctx, id) {
   return prisma.attachment.findMany({ where: { ticketId: t.id, inline: false, commentId: null }, orderBy: { createdAt: 'desc' }, select: { id: true, originalName: true, mimeType: true, size: true, createdAt: true, uploadedById: true } });
 }
 
+/** Mentioned people who may legitimately see this ticket (never the author; internal notes only reach employees). */
+async function resolveMentionUsers(t, mentionIds, internalNote, actorId) {
+  if (!mentionIds?.length) return [];
+  const teamIds = [...new Set([t.teamId, ...(t.teamAccesses || []).map((a) => a.teamId)].filter(Boolean))];
+  const directIds = [t.requesterId, t.assigneeId, ...(t.collaborators || []).map((x) => x.userId)].filter(Boolean);
+  const users = await prisma.user.findMany({
+    where: {
+      id: { in: mentionIds },
+      OR: [
+        { id: { in: directIds } },
+        { memberships: { some: { isActive: true, organizationId: t.organizationId } } },
+        { memberships: { some: { isActive: true, role: 'PLATFORM_ADMIN', organization: { type: 'INTERNAL', isActive: true } } } },
+        ...(teamIds.length ? [{ memberships: { some: { isActive: true, organization: { type: 'INTERNAL', isActive: true }, teamMemberships: { some: { teamId: { in: teamIds } } } } } }] : []),
+      ],
+    },
+    select: { id: true, name: true, email: true },
+  });
+  let out = users.filter((u) => u.id !== actorId);
+  if (internalNote) { const emp = await employeeIdSet(out.map((u) => u.id)); out = out.filter((u) => emp.has(u.id)); }
+  return out;
+}
+
 export async function addTicketComment(ctx, id, input) {
   const t = await loadVisibleTicket(ctx, id);
-  const { attachmentIds = [], mentionIds = [], ...data } = input;
+  const { attachmentIds = [], mentionIds = [], parentId: wantedParent, ...data } = input;
+  // A reply: the parent must be a comment of this ticket that the person can see. A reply to an internal note stays internal.
+  let parent = null; let parentId = null;
+  if (wantedParent) {
+    ({ parent, parentId } = await resolveParent(prisma, { where: { ticketId: t.id }, parentId: wantedParent, canSeeInternal: ctx.can('ticket.view_internal') }));
+    data.visibility = replyVisibility(parent.visibility, data.visibility);
+  }
   if (data.visibility === 'INTERNAL' && !ctx.can('ticket.comment_internal')) throw new AppError('Internal comment permission required', 403);
-  let c = await prisma.comment.create({ data: { ...data, ticketId: t.id, authorId: ctx.currentUser.id }, include: authorSelect });
+  let c = await prisma.comment.create({ data: { ...data, ticketId: t.id, authorId: ctx.currentUser.id, parentId }, include: authorSelect });
   const linked = await attachToComment(prisma, { commentId: c.id, body: data.body, attachmentIds, where: { ticketId: t.id }, userId: ctx.currentUser.id });
   if (linked) c = await prisma.comment.findUnique({ where: { id: c.id }, include: { ...authorSelect, ...withFiles } });
   else c = { ...c, attachments: [] };
-  await recordTicketEvents(prisma, t.id, ctx.currentUser.id, [{ type: 'COMMENT', toValue: c.id, note: (data.body || `Shared ${linked} file${linked === 1 ? '' : 's'}`).slice(0, 140), clientVisible: data.visibility === 'CLIENT' }]);
+  c = { ...c, reactions: [] };
+  await recordTicketEvents(prisma, t.id, ctx.currentUser.id, [{ type: 'COMMENT', fromValue: parent ? parent.id : null, toValue: c.id, note: (data.body || `Shared ${linked} file${linked === 1 ? '' : 's'}`).slice(0, 140), clientVisible: data.visibility === 'CLIENT' }]);
   await logActivity({
     actorId: ctx.currentUser.id, organizationId: t.organizationId, entityType: 'ticket', entityId: t.id,
-    action: 'commented', summary: `Comment added to ${t.key}`,
+    action: 'commented', summary: `${parent ? 'Reply' : 'Comment'} added to ${t.key}`,
     metadata: { visibility: data.visibility === 'INTERNAL' ? 'INTERNAL' : t.visibility, requesterId: t.requesterId },
   });
   {
@@ -491,27 +522,51 @@ export async function addTicketComment(ctx, id, input) {
     const commentBody = `${ctx.currentUser.name || ctx.currentUser.email} ${internalNote ? 'added an internal note on' : 'commented on'} \"${t.title}\" (${t.key}):\n\"${(data.body || `Sent ${linked} file${linked === 1 ? '' : 's'}`).slice(0, 200)}\"`;
     // Resolve mentions only to people who already have legitimate access to this ticket.
     // Existing recipients receive the normal comment email once; only additional mentions get a separate MENTION email.
-    const teamIds = [...new Set([t.teamId, ...(t.teamAccesses || []).map((a) => a.teamId)].filter(Boolean))];
-    const directIds = [t.requesterId, t.assigneeId, ...(t.collaborators || []).map((x) => x.userId)].filter(Boolean);
-    const mentionUsers = mentionIds.length ? await prisma.user.findMany({
-      where: {
-        id: { in: mentionIds },
-        OR: [
-          { id: { in: directIds } },
-          { memberships: { some: { isActive: true, organizationId: t.organizationId } } },
-          { memberships: { some: { isActive: true, role: 'PLATFORM_ADMIN', organization: { type: 'INTERNAL', isActive: true } } } },
-          ...(teamIds.length ? [{ memberships: { some: { isActive: true, organization: { type: 'INTERNAL', isActive: true }, teamMemberships: { some: { teamId: { in: teamIds } } } } } }] : []),
-        ],
-      },
-      select: { id: true },
-    }) : [];
-    let validMentions = mentionUsers.map((u) => u.id).filter((uid) => uid !== ctx.currentUser.id);
-    if (internalNote) { const emp = await employeeIdSet(validMentions); validMentions = validMentions.filter((uid) => emp.has(uid)); }
+    const validMentions = (await resolveMentionUsers(t, mentionIds, internalNote, ctx.currentUser.id)).map((u) => u.id);
+    // A reply tells the person being replied to once, with its own subject, instead of the general comment notice.
+    let replyIds = [];
+    if (parent && parent.authorId !== ctx.currentUser.id) {
+      replyIds = [parent.authorId];
+      if (internalNote) { const emp = await employeeIdSet(replyIds); replyIds = replyIds.filter((x) => emp.has(x)); } // never a client, for an internal reply
+      ids = ids.filter((x) => !replyIds.includes(x));
+    }
     await notifyPeople({ userIds: ids, actorId: ctx.currentUser.id, type: 'COMMENT', title: `${internalNote ? 'New internal note' : 'New comment'} on ${t.key}: ${t.title}`, href: ticketUrl(t), body: commentBody });
-    const extraMentions = validMentions.filter((uid) => !ids.includes(uid));
+    if (replyIds.length) await notifyPeople({ userIds: replyIds, actorId: ctx.currentUser.id, type: 'COMMENT', title: `${ctx.currentUser.name || ctx.currentUser.email} replied to your comment on ${t.key}: ${t.title}`, href: ticketUrl(t), body: commentBody });
+    const extraMentions = validMentions.filter((uid) => !ids.includes(uid) && !replyIds.includes(uid));
     if (extraMentions.length) await notifyPeople({ userIds: extraMentions, actorId: ctx.currentUser.id, type: 'MENTION', title: `${ctx.currentUser.name || ctx.currentUser.email} mentioned you on ${t.key}`, href: ticketUrl(t), body: commentBody });
   }
   return c;
+}
+
+// The comment must belong to this ticket and be one the person can see (clients never reach internal notes).
+const visibleComment = (ctx, t, commentId, extra = {}) => prisma.comment.findFirst({ where: { id: commentId, ticketId: t.id, ...(ctx.can('ticket.view_internal') ? {} : { visibility: 'CLIENT' }) }, ...extra });
+
+/** Edit your own comment or reply. The old text goes to the ticket history; the thread shows \"edited\". Files sent with it stay. */
+export async function editTicketComment(ctx, id, commentId, input) {
+  const t = await loadVisibleTicket(ctx, id);
+  const c = await visibleComment(ctx, t, commentId, { include: withFiles });
+  if (!c) throw new AppError('Comment not found', 404);
+  if (!canEditThreadComment(c, ctx.currentUser.id)) throw new AppError('You can only edit your own comments.', 403, 'COMMENT_AUTHOR_ONLY');
+  const body = input.body;
+  if (!body && !(c.attachments || []).length) throw new AppError('A comment cannot be empty.', 400, 'COMMENT_EMPTY');
+  if (body === c.body) throw new AppError('Nothing changed.', 400, 'COMMENT_UNCHANGED');
+  await attachToComment(prisma, { commentId: c.id, body, attachmentIds: [], where: { ticketId: t.id }, userId: ctx.currentUser.id }); // a screenshot pasted while editing
+  const updated = await prisma.comment.update({ where: { id: c.id }, data: { body, editedAt: new Date() }, include: { ...authorSelect, ...withFiles, ...reactionInclude } });
+  const internalNote = c.visibility === 'INTERNAL';
+  await recordTicketEvents(prisma, t.id, ctx.currentUser.id, [{ type: 'COMMENT_EDITED', fromValue: c.body.slice(0, 1000), toValue: c.id, note: body.slice(0, 140), clientVisible: !internalNote }]);
+  await logActivity({ actorId: ctx.currentUser.id, organizationId: t.organizationId, entityType: 'ticket', entityId: t.id, action: 'comment_edited', summary: `Comment edited on ${t.key}`, metadata: { visibility: internalNote ? 'INTERNAL' : t.visibility, requesterId: t.requesterId } });
+  // Only people newly @-mentioned by the edit are told.
+  const fresh = newMentions(c.body, await resolveMentionUsers(t, input.mentionIds, internalNote, ctx.currentUser.id));
+  if (fresh.length) await notifyPeople({ userIds: fresh.map((u) => u.id), actorId: ctx.currentUser.id, type: 'MENTION', title: `${ctx.currentUser.name || ctx.currentUser.email} mentioned you on ${t.key}`, href: ticketUrl(t), body: `${ctx.currentUser.name || ctx.currentUser.email} mentioned you in a comment on "${t.title}" (${t.key}):\n"${body.slice(0, 200)}"` });
+  return shapeComment(updated);
+}
+
+/** Add or take back my emoji on a comment or reply. Returns that comment's grouped reactions. */
+export async function toggleTicketCommentReaction(ctx, id, commentId, emoji) {
+  const t = await loadVisibleTicket(ctx, id);
+  const c = await visibleComment(ctx, t, commentId, { select: { id: true } });
+  if (!c) throw new AppError('Comment not found', 404);
+  return toggleCommentReaction(prisma, { commentId: c.id, userId: ctx.currentUser.id, emoji });
 }
 
 /** Which side (EMPLOYEE / CLIENT) of the signed-in person can open this ticket?

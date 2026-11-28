@@ -1,0 +1,85 @@
+/* Reddit-style comment threads on tickets and tasks: nested replies, clickable thread line, edit, reactions.
+   Additive: only .ct-* classes plus a few scoped composer tweaks. The look follows the product-review conversation. */
+.ct-thread { list-style: none; margin: 0; padding: 0; display: grid; gap: 12px; }
+.ct-node { --ct-avatar: 28px; --ct-gap: 10px; display: flex; align-items: flex-start; gap: var(--ct-gap); min-width: 0; }
+
+/* each top-level comment (with everything under it) is one card */
+.ct-thread > .ct-node { padding: 12px 14px 10px; border: 1px solid #d6dcf2; border-radius: 16px; background: #fff; box-shadow: 0 1px 2px rgba(40, 50, 110, .05); }
+.ct-thread > .ct-node.own { box-shadow: inset 3px 0 0 var(--color-brand, #5b4bf0), 0 1px 2px rgba(40, 50, 110, .05); }
+.ct-thread > .ct-node.internal { background: #fff9e8; border-color: #f0d995; }
+.ct-thread > .ct-node.internal.own { box-shadow: inset 3px 0 0 #d9a21b, 0 1px 2px rgba(40, 50, 110, .05); }
+
+/* avatar + thread line (click the line to collapse the thread) */
+.ct-rail { flex: none; align-self: stretch; width: var(--ct-avatar); display: flex; flex-direction: column; align-items: center; gap: 6px; }
+.ct-rail .avatar { width: var(--ct-avatar); height: var(--ct-avatar); font-size: 10px; flex: none; }
+.ct-line { flex: 1; width: 18px; min-height: 14px; padding: 0; border: 0; border-radius: 4px; cursor: pointer; background: linear-gradient(#ccd3ee, #ccd3ee) center / 2px 100% no-repeat; }
+.ct-line:hover, .ct-line:focus-visible { background: linear-gradient(var(--color-brand, #5b4bf0), var(--color-brand, #5b4bf0)) center / 3px 100% no-repeat; outline: 0; }
+.ct-node.collapsed .ct-rail { align-self: flex-start; }
+
+.ct-main { flex: 1; min-width: 0; display: grid; gap: 6px; }
+.ct-head { display: flex; align-items: center; flex-wrap: wrap; gap: 3px 8px; font-size: 13px; min-height: var(--ct-avatar); }
+.ct-head b { font-size: 14.5px; color: var(--color-ink, #12162b); overflow-wrap: anywhere; }
+.ct-head time { font-size: 12px; color: var(--color-muted, #5b6279); }
+.ct-edited { font-style: normal; font-size: 12px; color: var(--color-muted, #5b6279); }
+.ct-expand { border: 0; background: none; padding: 0; font-size: 12.5px; font-weight: 700; color: var(--color-brand-600, #4a3adb); cursor: pointer; }
+.ct-head .note-pill, .ct-composer .note-pill { font-style: normal; font-size: 11.5px; font-weight: 700; padding: 1px 9px; border-radius: 99px; background: #fbe9b3; color: #7a5200; }
+.ct-body { line-height: 1.55; overflow-wrap: anywhere; font-size: 14.5px; }
+.ct-files { margin-top: 2px; }
+
+/* reactions */
+.ct-reacts { display: flex; flex-wrap: wrap; align-items: center; gap: 5px; }
+.ct-react { display: inline-flex; align-items: center; gap: 5px; min-height: 28px; padding: 0 10px; border: 1px solid #d5d9e6; border-radius: 99px; background: #fff; font-size: 14px; line-height: 1; cursor: pointer; transition: transform .12s, border-color .12s; }
+.ct-react i { font-style: normal; font-size: 12px; font-weight: 700; color: var(--color-muted, #5b6279); }
+.ct-react:hover:not(:disabled) { border-color: var(--color-brand, #5b4bf0); transform: translateY(-1px); }
+.ct-react:active:not(:disabled) { transform: scale(.93); }
+.ct-react.mine { background: #eeecff; border-color: #bdb5ff; }
+.ct-react.mine i { color: var(--color-brand-600, #4a3adb); }
+.ct-react:disabled { cursor: default; opacity: .75; }
+.ct-react span { display: inline-block; animation: ct-pop .22s ease-out; }
+@keyframes ct-pop { 0% { transform: scale(.4); } 70% { transform: scale(1.3); } 100% { transform: scale(1); } }
+
+/* action row: React, Reply, Edit, Delete */
+.ct-actions { display: flex; flex-wrap: wrap; gap: 2px 2px; margin-left: -8px; }
+.ct-actions button { display: inline-flex; align-items: center; gap: 5px; min-height: 30px; padding: 0 9px; border: 0; border-radius: 8px; background: none; color: var(--color-muted, #5b6279); font-size: 12.5px; font-weight: 700; cursor: pointer; }
+.ct-actions button:hover, .ct-actions button[aria-expanded="true"] { background: #eef0fb; color: var(--color-ink, #12162b); }
+.ct-actions button.danger:hover { background: #fde8ea; color: #c2263a; }
+.ct-actions button:focus-visible, .ct-react:focus-visible, .ct-picker button:focus-visible { outline: 2px solid var(--color-brand, #5b4bf0); outline-offset: 1px; }
+
+/* the emoji palette (fixed to the screen so a scrolling window never clips it) */
+.ct-picker { position: fixed; z-index: 100001; display: flex; flex-wrap: wrap; gap: 2px; padding: 5px; border: 1px solid #e7e9f1; border-radius: 14px; background: #fff; box-shadow: 0 8px 24px rgba(16, 22, 42, .18); animation: ct-pick-in .14s ease-out; }
+.ct-picker button { display: grid; place-items: center; width: 34px; height: 34px; padding: 0; border: 0; border-radius: 10px; background: none; font-size: 19px; line-height: 1; cursor: pointer; transition: transform .1s, background .1s; }
+.ct-picker button:hover { background: #eeecff; transform: scale(1.2); }
+.ct-picker button.on { background: #eeecff; box-shadow: inset 0 0 0 1.5px var(--color-brand, #5b4bf0); }
+@keyframes ct-pick-in { from { opacity: 0; transform: translateY(4px) scale(.96); } to { opacity: 1; transform: none; } }
+
+/* replies */
+.ct-replies { list-style: none; margin: 4px 0 0; padding: 0; display: grid; gap: 12px; }
+.ct-replies.flat { margin-left: calc(-1 * (var(--ct-avatar) + var(--ct-gap))); } /* very deep threads stop indenting so they stay readable */
+
+/* reply and edit boxes sit inside the thread: smaller, never sticky */
+.composer.ct-composer.reply, .composer.ct-composer.edit { position: static; padding: 8px; gap: 6px; box-shadow: none; }
+.composer.ct-composer.reply textarea, .composer.ct-composer.edit textarea { min-height: 54px; }
+.composer.ct-composer .composer-bar { flex-wrap: wrap; }
+.composer.ct-composer.reply .composer-hint, .composer.ct-composer.edit .composer-hint { order: 9; flex: 1 1 100%; text-align: left; white-space: normal; }
+.composer.ct-composer.reply .composer-bar > .secondary, .composer.ct-composer.edit .composer-bar > .secondary { margin-left: auto; }
+.composer.ct-composer.reply .composer-bar .secondary.sm, .composer.ct-composer.edit .composer-bar .secondary.sm { display: inline-flex; align-items: center; gap: 4px; }
+
+@media (max-width: 720px) {
+  .ct-node { --ct-avatar: 24px; --ct-gap: 8px; }
+  .ct-thread > .ct-node { padding: 10px 10px 8px; border-radius: 14px; }
+  .ct-rail .avatar { font-size: 9px; }
+  .ct-head b { font-size: 14px; }
+  .ct-body { font-size: 15px; }
+  .ct-actions { margin-left: -6px; }
+  .ct-actions button { min-height: 36px; padding: 0 10px; }
+  .ct-react { min-height: 32px; }
+  .ct-picker { flex-wrap: wrap; }
+  .ct-picker button { width: 36px; height: 36px; }
+  /* reply / edit boxes: buttons share the row instead of the page-wide two-column grid */
+  .composer.ct-composer .composer-bar { display: flex; flex-wrap: wrap; }
+  .composer.ct-composer .composer-bar .btn-soft { width: auto; flex: 1 1 auto; min-height: 40px; }
+  .composer.ct-composer .composer-bar select { flex: 1 1 140px; width: auto; min-height: 40px; }
+  .composer.ct-composer .composer-bar .primary, .composer.ct-composer .composer-bar .secondary { flex: 1 1 auto; grid-column: auto; min-height: 40px; justify-content: center; }
+  .composer.ct-composer .composer-hint { order: 9; flex: 1 1 100%; }
+}
+@media (prefers-reduced-motion: reduce) { .ct-react span, .ct-picker { animation: none; } .ct-react, .ct-picker button { transition: none; } }

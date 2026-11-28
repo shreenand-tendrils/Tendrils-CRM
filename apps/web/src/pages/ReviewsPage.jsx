@@ -568,7 +568,8 @@ function ReviewDetail({ id, me, notify, onChanged }) {
           {tops.map((c) => <CommentNode key={c.id} c={c} kids={kids} depth={0} ctx={threadCtx} />)}
         </ul>
         <form className="rv-comment" onSubmit={sendComment}>
-          <input value={comment} onChange={(e) => setComment(e.target.value)} placeholder="Write a comment…" maxLength={4000} aria-label="Comment" />
+          <textarea rows={2} value={comment} onChange={(e) => setComment(e.target.value)} placeholder="Write a comment… (Ctrl+Enter to send)" maxLength={4000} aria-label="Comment"
+            onKeyDown={(e) => { if (e.key === "Enter" && (e.ctrlKey || e.metaKey)) { e.preventDefault(); sendComment(e); } }} />
           <button className="primary" disabled={busy || !comment.trim()} aria-label="Send comment"><Send size={16} /></button>
         </form>
         </>)}

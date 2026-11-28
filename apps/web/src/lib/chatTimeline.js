@@ -12,7 +12,7 @@ export function dayLabel(v, now = new Date()) {
 }
 
 // Ticket activity worth showing between messages (comments and file events already appear as messages / files).
-const HIDDEN_EVENTS = new Set(["COMMENT", "ATTACHMENT", "ATTACHMENT_REMOVED"]);
+const HIDDEN_EVENTS = new Set(["COMMENT", "COMMENT_EDITED", "ATTACHMENT", "ATTACHMENT_REMOVED"]);
 export const isActivityEvent = (e) => !HIDDEN_EVENTS.has(e.type);
 
 /** The message that starts the "New messages" line: the n-th message from somebody else, counted from the end. */
