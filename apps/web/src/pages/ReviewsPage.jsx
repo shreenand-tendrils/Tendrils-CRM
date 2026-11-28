@@ -29,6 +29,7 @@ const fileIcon = (i) => (/sheet|excel|csv/.test(i.mimeType || "") || /\.(xlsx?|x
 const hostOf = (u) => { try { return new URL(u).hostname.replace(/^www\./, ""); } catch { return u; } };
 // Timeline rows written by the system (not typed by a person): shown as quiet lines in the conversation.
 const SYS_KINDS = new Set(["SYSTEM", "ROUTED", "ASSIGNED", "REASSIGNED", "CLIENT_SHARED"]);
+const HIST_ICON = { APPROVED: CheckCircle2, CHANGES: MessageSquareWarning, VERSION: Upload, COMMENT: MessageSquare, ASSIGNED: UserCheck, REASSIGNED: UserCheck, ROUTED: Send, CLIENT_SHARED: Share2, SYSTEM: History };
 const QUICK = ["👍", "✅", "👀", "❤️", "🎉", "🙏", "😂", "❓"]; // same set the server accepts (and chat uses)
 /** Add my reaction, or take it back if I already reacted (also used to undo an optimistic update). */
 const toggleReaction = (list = [], emoji, uid) => {
@@ -306,6 +307,7 @@ function ItemCard({ reviewId, item, notify }) {
       <a className="rv-item link" href={item.url} target="_blank" rel="noopener noreferrer">
         <span className="rv-ico"><Link2 size={18} /></span>
         <span className="rv-item-main"><b>{item.title}</b><small>{hostOf(item.url)}</small></span>
+        <span className="rv-tag">Link</span>
         <ExternalLink size={16} className="rv-go" />
       </a>
     );
@@ -314,8 +316,9 @@ function ItemCard({ reviewId, item, notify }) {
   const previewable = /^(image\/|application\/pdf)/.test(item.mimeType || "");
   return (
     <div className="rv-item file">
-      <span className="rv-ico file"><Icon size={18} /></span>
+      <span className={"rv-ico file " + (Icon === FileSpreadsheet ? "sheet" : Icon === ImageIcon ? "img" : "doc")}><Icon size={18} /></span>
       <span className="rv-item-main"><b>{item.title}</b><small>{fmtSize(item.size)}</small></span>
+      <span className="rv-tag">{/\.([a-z0-9]{1,5})$/i.exec(item.originalName || "")?.[1]?.toUpperCase() || "FILE"}</span>
       <span className="rv-item-actions">
         {previewable && <button type="button" className="btn-soft sm" onClick={() => run({})}><Eye size={14} /> Open</button>}
         <button type="button" className="btn-soft sm" onClick={() => run({ download: true })}><Download size={14} /> Download</button>
@@ -350,7 +353,7 @@ function CommentNode({ c, kids, depth, ctx }) {
   const submit = async (e) => { e.preventDefault(); const body = text.trim(); if (!body) return; const ok = await (mode === "edit" ? save(c.id, body) : send(c.id, body)); if (ok) { setMode(null); setText(""); } };
   if (sys) return <li className={"rv-node k-" + c.kind.toLowerCase()}><div className="rv-node-main"><p className="rv-log-sys"><time>{fmtDateTime(c.createdAt)}</time> · {c.body}</p></div></li>;
   return (
-    <li className={"rv-node k-" + c.kind.toLowerCase() + (collapsed ? " collapsed" : "")}>
+    <li className={"rv-node k-" + c.kind.toLowerCase() + (collapsed ? " collapsed" : "") + (mine ? " mine" : "")}>
       <div className="rv-node-rail"><Avatar name={nameOf(c.author)} />{!collapsed && <button type="button" className="rv-thread-line" aria-label="Collapse thread" title="Collapse thread" onClick={() => setCollapsed(true)} />}</div>
       <div className="rv-node-main">
         <p className="rv-log-head"><b>{mine ? "You" : nameOf(c.author)}</b>
@@ -539,7 +542,7 @@ function ReviewDetail({ id, me, notify, onChanged }) {
       <section className="rv-sec flat">
         <div className="rv-sec-head"><h3>What to review <small>version {r.version}</small></h3>
           {r.isRequester && r.status !== "CANCELLED" && <button className="btn-soft sm" onClick={() => setAdding((v) => !v)}><Plus size={14} /> Add or upload new version</button>}</div>
-        <ItemGroups reviewId={r.id} items={current} notify={notify} />{!current.length && <small className="muted">Nothing attached to this version.</small>}
+        <ItemGroups reviewId={r.id} items={current} notify={notify} />{!current.length && <div className="rv-none"><Paperclip size={18} /> Nothing attached to this version.</div>}
         {adding && (
           <div className="rv-add">
             <Collector links={links} setLinks={setLinks} files={files} setFiles={setFiles} fileProducts={fileProducts} setFileProducts={setFileProducts} notify={notify} compact />
@@ -563,7 +566,18 @@ function ReviewDetail({ id, me, notify, onChanged }) {
             {r.comments.map((c) => {
               const who = c.author.id === me?.user?.id ? "You" : nameOf(c.author);
               const text = c.kind === "APPROVED" ? "approved" : c.kind === "CHANGES" ? "asked for changes" : c.kind === "VERSION" ? `uploaded version ${c.version}${c.body && !/^Uploaded version/.test(c.body) ? `: ${c.body}` : ""}` : c.kind === "COMMENT" ? `commented: “${c.body.length > 90 ? c.body.slice(0, 90) + "…" : c.body}”` : c.body;
-              return <li key={c.id} className={"h-" + c.kind.toLowerCase()}><time>{fmtDateTime(c.createdAt)}</time><span><b>{SYS_KINDS.has(c.kind) && c.kind !== "SYSTEM" ? "" : who + " "}</b>{SYS_KINDS.has(c.kind) && c.kind !== "SYSTEM" ? <>{text}<small> · {who}</small></> : text}{c.kind !== "SYSTEM" && c.version ? <i className="rv-v">v{c.version}</i> : null}</span></li>;
+              const sysLike = SYS_KINDS.has(c.kind) && c.kind !== "SYSTEM";
+              const HIcon = HIST_ICON[c.kind] || History;
+              return (
+                <li key={c.id} className={"h-" + c.kind.toLowerCase()}>
+                  <span className="rv-h-ico"><HIcon size={15} /></span>
+                  <span className="rv-h-body">
+                    <span className="rv-h-line"><b>{sysLike ? "" : who + " "}</b>{c.kind === "COMMENT" ? "commented" : sysLike ? <>{text}<small> · {who}</small></> : text}{c.kind !== "SYSTEM" && c.version ? <i className="rv-v">v{c.version}</i> : null}</span>
+                    {c.kind === "COMMENT" && <span className="rv-h-quote">“{c.body.length > 90 ? c.body.slice(0, 90) + "…" : c.body}”</span>}
+                  </span>
+                  <time>{fmtDateTime(c.createdAt)}</time>
+                </li>
+              );
             })}
           </ol>
         ) : (<>
