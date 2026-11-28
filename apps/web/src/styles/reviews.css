@@ -651,3 +651,47 @@ a.rv-att:hover { border-color: var(--color-brand); box-shadow: 0 0 0 3px rgba(91
 .rv-item-main b { white-space: normal; display: -webkit-box; -webkit-line-clamp: 2; -webkit-box-orient: vertical; overflow: hidden; overflow-wrap: anywhere; }
 .rv-item-main small { overflow-wrap: anywhere; }
 .rv-assign { box-shadow: var(--rv-card-shadow), 0 0 0 1.5px #cfc8ff; }
+
+/* ---- 4.9.54d: right column visual polish (note, details, reviewers) ---- */
+.rv-dash-side { gap: 14px; }
+
+/* note */
+.rv-dash-side .rv-desc { display: block; -webkit-line-clamp: unset; overflow: visible; padding: 14px 18px 15px; border: 0; border-radius: 16px; background: linear-gradient(180deg, #f6f4ff, #fbfaff); box-shadow: 0 0 0 1px #e3dfff, 0 2px 8px rgba(91, 75, 240, .06); color: #272c47; font-size: 14.5px; line-height: 1.6; letter-spacing: .005em; }
+.rv-dash-side .rv-desc::before { content: "Note"; display: block; margin-bottom: 5px; color: var(--color-brand-600); font-size: 10.5px; font-weight: 800; letter-spacing: .09em; text-transform: uppercase; }
+
+/* details card */
+.rv-detail.dash .rv-dash-side .rv-own { border-radius: 16px; background: #fff; box-shadow: var(--rv-card-shadow), 0 0 0 1px var(--color-line); overflow: hidden; }
+.rv-detail.dash .rv-dash-side .rv-own > div { display: grid; gap: 4px; padding: 13px 18px; border: 0; border-bottom: 1px solid #eef0f6; box-shadow: none; background: #fff; }
+.rv-detail.dash .rv-dash-side .rv-own > div:last-child { border-bottom: 0; }
+.rv-detail.dash .rv-dash-side .rv-own small { font-size: 10.5px; font-weight: 800; letter-spacing: .09em; color: #8a90ab; }
+.rv-detail.dash .rv-dash-side .rv-own b { display: flex; align-items: center; gap: 10px; font-size: 15px; font-weight: 700; letter-spacing: -.005em; color: var(--color-ink); }
+.rv-detail.dash .rv-dash-side .rv-own b svg { color: var(--color-brand-600); flex: none; }
+.rv-detail.dash .rv-dash-side .rv-own b .avatar { display: inline-grid; place-items: center; width: 30px; height: 30px; flex: none; font-size: 11px; font-weight: 800; line-height: 1; }
+.rv-detail.dash .rv-dash-side .rv-own > div > span:last-child { display: block; font-size: 12.5px; color: #6b7390; padding-left: 0; }
+.rv-detail.dash .rv-dash-side .rv-own > div:not(.rv-next):not(.rv-own-actions) > span:last-child { padding-left: 0; }
+
+/* next step: the one thing to notice */
+.rv-detail.dash .rv-dash-side .rv-own .rv-next { order: -1; padding: 15px 18px 16px; border-bottom: 0; color: #fff; background: linear-gradient(135deg, #5b4bf0 0%, #7d6fff 100%); }
+.rv-detail.dash .rv-dash-side .rv-own .rv-next small { color: rgba(255, 255, 255, .72); }
+.rv-detail.dash .rv-dash-side .rv-own .rv-next b { font-size: 17px; font-weight: 800; color: #fff; line-height: 1.25; }
+.rv-detail.dash .rv-dash-side .rv-own .rv-next > span:last-child { color: rgba(255, 255, 255, .82); font-weight: 600; }
+.rv-detail.dash .rv-dash-side .rv-own .rv-next.done { background: linear-gradient(135deg, #17915a 0%, #36b982 100%); }
+.rv-detail.dash .rv-dash-side .rv-own .rv-next.resubmit { background: linear-gradient(135deg, #d98200 0%, #f2a52f 100%); }
+.rv-detail.dash .rv-dash-side .rv-own .rv-next.withdrawn { background: linear-gradient(135deg, #6b7390 0%, #8c93ad 100%); }
+.rv-detail.dash .rv-dash-side .rv-own .rv-next.done b, .rv-detail.dash .rv-dash-side .rv-own .rv-next.resubmit b, .rv-detail.dash .rv-dash-side .rv-own .rv-next.withdrawn b { color: #fff; }
+
+.rv-detail.dash .rv-dash-side .rv-own .rv-own-actions { display: flex; gap: 8px; padding: 12px 14px; background: #f7f8fd; border-top: 1px solid #eef0f6; }
+.rv-detail.dash .rv-dash-side .rv-own .rv-own-actions .btn-soft { flex: 1 1 130px; min-height: 38px; font-weight: 700; background: #fff; box-shadow: inset 0 0 0 1px var(--color-line-strong); }
+.rv-detail.dash .rv-dash-side .rv-own .rv-own-actions .btn-soft:hover { box-shadow: inset 0 0 0 1px var(--color-brand); color: var(--color-brand-600); }
+
+/* reviewers */
+.rv-dash-side .rv-sec { padding: 16px 18px; gap: 12px; }
+.rv-dash-side .rv-sec-head h3 { font-size: 16px; font-weight: 800; letter-spacing: -.01em; gap: 10px; }
+.rv-dash-side .rv-sec-head h3 small { font-size: 12px; font-weight: 700; letter-spacing: 0; word-spacing: .12em; }
+.rv-progress { height: 8px; border-radius: 99px; background: #e9ebf3; }
+.rv-progress i.ok { background: linear-gradient(90deg, #22a06b, #3cc48c); }
+.rv-reviewers li { padding: 11px 2px; }
+.rv-reviewers .avatar { width: 38px; height: 38px; font-size: 12.5px; font-weight: 800; }
+.rv-r-main b { font-size: 15px; font-weight: 700; }
+.rv-resp { font-size: 10.5px; letter-spacing: .04em; text-transform: uppercase; padding: 2px 9px; }
+.rv-dec { font-size: 12.5px; }
