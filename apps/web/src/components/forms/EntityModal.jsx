@@ -6,6 +6,7 @@ import { can } from "../../lib/rbac";
 import { peopleOfTeams } from "../../lib/teams";
 import { clipboardFiles, isImage } from "../../lib/paste";
 import TeamMultiSelect from "../ui/TeamMultiSelect";
+import "../../styles/modal-single.css";
 
 // field = [name, label, type, required, visible(me)]
 const configs = {
@@ -128,7 +129,7 @@ export default function EntityModal({ kind, data, onClose, onSubmit, saving, ini
   };
 
   const attachBlock = canPaste && (
-            <div className="field">
+            <div className="field wide">
               <label htmlFor="f-attach">Attach files <small className="hint">(optional · up to {MAX_MB} MB each)</small></label>
               <label className="upload" htmlFor="f-attach"><Paperclip size={18} /><span>Choose files to attach (images, PDF, documents, ZIP)</span>
                 <input id="f-attach" type="file" multiple onChange={(e) => { addFiles(e.target.files); e.target.value = ""; }} />
@@ -140,7 +141,7 @@ export default function EntityModal({ kind, data, onClose, onSubmit, saving, ini
 
   return (
     <div className="overlay">
-      <form className="modal" onSubmit={submit} role="dialog" aria-label={config.title}>
+      <form className="modal modal-single" onSubmit={submit} role="dialog" aria-label={config.title}>
         <div className="modal-head">
           <span><small>WORKSPACE</small><h2>{config.title}</h2></span>
           <button type="button" onClick={onClose} aria-label="Close"><X /></button>
@@ -150,7 +151,7 @@ export default function EntityModal({ kind, data, onClose, onSubmit, saving, ini
           {initial?.parentId && <p className="hint"><Info size={13} style={{ verticalAlign: -2 }} /> Subtask of {(data.tasks || []).find((t) => t.id === initial.parentId)?.title || "the parent task"}.</p>}
           {fields.map(([name, label, type, required]) => (
             <Fragment key={name}>
-            <div className="field">
+            <div className={"field" + (["title", "name", "description", "teamPeople", "clientCollab", "projectPeople", "projectTeams", "requestTeams"].includes(type === "text" || type === "textarea" ? name : type) ? " wide" : "")}>
               <label htmlFor={`f-${name}`}>{label}{required && <i> *</i>}</label>
               {type === "textarea" ? <>
                     <textarea id={`f-${name}`} name={name} defaultValue={initial?.[name]}

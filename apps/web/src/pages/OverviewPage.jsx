@@ -8,6 +8,7 @@ import { formatDate, isOverdue } from "../lib/formatters";
 import ClientOverview from "../components/dashboard/ClientOverview";
 import AnalyticsPanel from "../components/dashboard/AnalyticsPanel";
 import { TicketStatusBadge } from "../components/ui/StatusBadge";
+import GameWidget from "../components/game/GameWidget";
 
 export default function OverviewPage({ data, onSelectTicket }) {
   const m = data.dashboard?.metrics || {};
@@ -32,6 +33,8 @@ export default function OverviewPage({ data, onSelectTicket }) {
         <div><span className="kicker">YOUR OPERATIONS AT A GLANCE</span><h2>Make room for great work.</h2><p>Tickets, their tasks and everything you own are below.</p></div>
         <div className="banner-mark">t.</div>
       </div>
+
+      <GameWidget />
 
       <AnalyticsPanel staff projects={m.projects} />
 

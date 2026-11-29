@@ -10,6 +10,7 @@ import { notifyPeople, findTeamManagers, notifyTeams } from './notify.service.js
 import { assertDueNotPast, assertAssignees, assertProjectInOrg, assertTicketInOrg, loadTeamMemberIds } from './guards.js';
 import { syncTaskFromTicket, syncTicketFromTask, assertTaskSubtasksDone } from './ticketTask.service.js';
 import { recordTicketEvents } from './ticketHistory.service.js';
+import * as game from './gamification.service.js';
 import { assigneesOutsideTeams } from './ticketRouting.js';
 import { resolveAssignees, taskCommentRecipients, canApproveTask, taskReviewerTeamIds, reviewAuthorityOf, canFinishTask, REVIEW_HINT, recordClientReviewRequest } from './review.js';
 import { AppError } from '../errors/AppError.js';
@@ -145,6 +146,7 @@ export async function createTask(ctx, input) {
     action: 'created', summary: `Created task ${task.title}`,
   });
   for (const userId of ids) await notifyAssignment({ userId, actor: ctx.currentUser, title: task.title, kind: 'task', href: link(task) });
+  if (ctx.isInternal && !task.autoCreated) game.onCreated('task', ctx.currentUser.id, task);
   if (task.ticketId) await recordTicketEvents(prisma, task.ticketId, ctx.currentUser.id, [{ type: 'TASK', toValue: task.id, toLabel: task.title, clientVisible: false }]);
   const foreign = [...new Set([task.teamId, ...teamIds].filter(Boolean))];
   if (foreign.length) { // every member of each other team hears about it, even when someone is already assigned
@@ -323,6 +325,8 @@ export async function patchTask(ctx, id, input) {
     const reviewers = await findTeamManagers(reviewerTeamIds);
     await notifyPeople({ userIds: reviewers.map((u) => u.id), actorId: ctx.currentUser.id, type: 'STATUS_CHANGE', title: `Task ready for your review: ${task.title}`, body: `${ctx.currentUser.name || ctx.currentUser.email} submitted this cross-team task for review.`, href: link(task) });
   }
+  if (data.status && data.status !== old.status) game.onTaskStatus({ task, oldStatus: old.status, assigneeIds: nextIds ?? assigneeIdsNow });
+  if (syncedTicket?.status === 'CLOSED' && syncedTicket.id) game.onTicketClosed(syncedTicket.id);
   if (syncedTicket?.status === 'REVIEW_TEST' && syncedTicket.requesterId) {
     await notifyPeople({ userIds: [syncedTicket.requesterId], actorId: ctx.currentUser.id, type: 'STATUS_CHANGE', title: `${syncedTicket.key} is ready for your review`, body: `All linked work for "${syncedTicket.title}" is complete. Please approve it or send it back with feedback.`, href: `/?ticket=${syncedTicket.id}` });
   }
@@ -355,6 +359,7 @@ export async function addTaskComment(ctx, taskId, input) {
   c = linked ? await prisma.comment.findUnique({ where: { id: c.id }, include: { ...authorSelect, ...withFiles } }) : { ...c, attachments: [] };
   c = { ...c, reactions: [] };
   await logActivity({ actorId: ctx.currentUser.id, organizationId: t.organizationId, entityType: 'task', entityId: t.id, action: 'commented', summary: `${parent ? 'Reply' : 'Comment'} added to task ${t.title}` });
+  game.onComment(ctx.currentUser.id, 'task', t.id, c.id);
   const earlier = await prisma.comment.findMany({ where: { taskId: t.id }, select: { authorId: true }, distinct: ['authorId'] });
   const replyTo = parent && parent.authorId !== ctx.currentUser.id ? parent.authorId : null; // told once, with its own subject
   const toIds = [...new Set([...taskCommentRecipients(t, ctx.currentUser.id), ...earlier.map((e) => e.authorId)])].filter((id) => id !== ctx.currentUser.id && id !== replyTo);

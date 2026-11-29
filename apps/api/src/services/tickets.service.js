@@ -19,6 +19,7 @@ import { diffTicketEvents, clientView } from './ticketEvents.js';
 import { accessTeamIdsFor, isMemberOfAnyTeam, planAssignee, planCollaborators, normalizeTeamPicks } from './ticketRouting.js';
 import { canDeleteTicket, reviewTaskAsClient } from './review.js';
 import { AppError } from '../errors/AppError.js';
+import * as game from './gamification.service.js';
 import { loadContextByUserId, MODES } from './session.js';
 
 const authorSelect = { author: { select: { id: true, name: true, email: true } } };
@@ -235,6 +236,7 @@ export async function createTicket(ctx, input) {
     if (task) { try { await syncCollaboratorsToTask(prisma, t.id); } catch (e) { console.error(`[ticket→task] could not add collaborators to the task of ${t.key}:`, e.message); } }
     await mailCollaborators(ctx, t, collabIds, accessTeamIds);
   }
+  if (ctx.isInternal) game.onCreated('ticket', ctx.currentUser.id, t);
   return { ...t, task: task && { id: task.id, status: task.status } };
 }
 
@@ -362,6 +364,7 @@ export async function patchTicket(ctx, id, input) {
   if (collabPlan?.added.length) await mailCollaborators(ctx, t, collabPlan.added, nextAccessIds);
   if (collabPlan?.removed.length) await notifyPeople({ userIds: collabPlan.removed.filter((id) => id !== t.assigneeId), actorId: ctx.currentUser.id, type: 'SYSTEM', title: `You are no longer a collaborator on ${t.key}`, body: `${ctx.currentUser.name || ctx.currentUser.email} removed you as a collaborator on "${t.title}" (${t.key}).`, href: '/tickets', email: false });
   await ticketLog(ctx, t, 'updated', autoUnassigned ? `Updated ticket ${t.key} (team changed, assignee cleared because they are not in the new team)` : `Updated ticket ${t.key}`);
+  if (data.status === 'CLOSED' && old.status !== 'CLOSED') game.onTicketClosed(t.id);
   if (data.status && data.status !== old.status) {
     const approvedFromReview = isRequester && old.status === 'REVIEW_TEST' && data.status === 'CLOSED';
     const actorName = ctx.currentUser.name || ctx.currentUser.email;
@@ -497,6 +500,7 @@ export async function addTicketComment(ctx, id, input) {
   }
   if (data.visibility === 'INTERNAL' && !ctx.can('ticket.comment_internal')) throw new AppError('Internal comment permission required', 403);
   let c = await prisma.comment.create({ data: { ...data, ticketId: t.id, authorId: ctx.currentUser.id, parentId }, include: authorSelect });
+  if (ctx.isInternal) game.onComment(ctx.currentUser.id, 'ticket', t.id, c.id);
   const linked = await attachToComment(prisma, { commentId: c.id, body: data.body, attachmentIds, where: { ticketId: t.id }, userId: ctx.currentUser.id });
   if (linked) c = await prisma.comment.findUnique({ where: { id: c.id }, include: { ...authorSelect, ...withFiles } });
   else c = { ...c, attachments: [] };

@@ -3,6 +3,10 @@ import { LogOut, PanelLeftClose, PanelLeftOpen, X } from "lucide-react";
 import Brand from "../ui/Brand";
 import Avatar from "../ui/Avatar";
 import DevLogin from "../dev/DevLogin";
+import { Flame } from "lucide-react";
+import { Link } from "react-router-dom";
+import { useGame } from "../../lib/gameStore";
+import "../../styles/game.css";
 import { primaryNavigation, adminNavigation, utilityNavigation } from "../../lib/navigation";
 import { can, ROLE_LABELS, topRole } from "../../lib/rbac";
 
@@ -20,6 +24,17 @@ async function signOut() {
 }
 
 // Fixed viewport sidebar; only the navigation region scrolls. Desktop can collapse it to icons; phones use a drawer.
+function SideXp({ me, collapsed, onNavigate }) {
+  const g = useGame(!!me?.isInternal);
+  if (!g) return null;
+  return (
+    <Link to="/arena" className="side-xp" onClick={onNavigate} title={`Level ${g.level} · ${g.xp} XP · ${g.streak.current}-day streak`}>
+      <span className="lvl-badge">{g.level}</span>
+      {!collapsed && <span className="side-xp-main"><b><span>{g.title}</span>{g.streak.current > 0 && <span className="flame"><Flame size={13} />{g.streak.current}</span>}</b><span className="xp-bar"><i style={{ width: `${g.pct}%` }} /></span></span>}
+    </Link>
+  );
+}
+
 export default function Sidebar({ me, unread, chatUnread = 0, collapsed, onToggleCollapse, onNavigate }) {
   const badge = (to) => (to === "/notifications" ? unread : to === "/chat" ? chatUnread : 0);
   const item = (n) => {
@@ -54,6 +69,7 @@ export default function Sidebar({ me, unread, chatUnread = 0, collapsed, onToggl
 
       <div className="side-bottom">
         <DevLogin variant="switcher" />
+        {me?.isInternal && <SideXp me={me} collapsed={collapsed} onNavigate={onNavigate} />}
         <div className="user">
           <Avatar name={me?.user?.name || me?.user?.email} />
           <span>

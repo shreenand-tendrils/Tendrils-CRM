@@ -36,6 +36,9 @@ import AdminPage from "../../pages/AdminPage";
 import ReportsPage from "../../pages/ReportsPage";
 import ResourcesPage from "../../pages/ResourcesPage";
 import ReviewsPage from "../../pages/ReviewsPage";
+import ArenaPage from "../../pages/ArenaPage";
+import XpToast from "../game/XpToast";
+import { gameCheckin, resetGame } from "../../lib/gameStore";
 import { uploadErrorText } from "../../lib/files";
 
 const pageMeta = {
@@ -47,6 +50,7 @@ const pageMeta = {
   "/tickets": ["Tickets", "Every request has an owner, a priority and a next step."],
   "/tasks": ["Tasks", "Your team’s work, deadlines and what needs attention."],
   "/chat": ["Chat", "Talk with your team, in General or per project."],
+  "/arena": ["Arena", "Earn XP for great work, keep your streak alive and cheer on your team."],
   "/reviews": ["Reviews", "Share links and files for quick review. Approve, or ask for changes, without raising a ticket."],
   "/reminders": ["Reminders", "Your private flags and reminders. Only you can see them."],
   "/notes": ["My notes", "Private notes that only you can see. Never emailed or shared."],
@@ -109,6 +113,9 @@ export default function WorkspaceShell({ data, refresh, setData }) {
       note(notification.title);
     });
   }, [meId, note, setData]);
+
+  // Opening the app counts as today's check-in: extends the streak and pays a few XP (staff only, once a day).
+  useEffect(() => { if (internal && meId) gameCheckin(); else resetGame(); }, [internal, meId]);
 
   const [chatUnread, setChatUnread] = useState(0);
   useEffect(() => {
@@ -258,6 +265,7 @@ export default function WorkspaceShell({ data, refresh, setData }) {
             <Route path="/documents" element={<ResourcesPage me={me} notify={note} />} />
             <Route path="/projects" element={<ProjectsPage data={data} onRefresh={refresh} notify={note} />} />
             <Route path="/chat" element={guard(can(me, "chat.use"), "team chat", <ChatPage me={me} users={data.users || []} notify={note} />)} />
+            <Route path="/arena" element={guard(internal, "the arena", <ArenaPage me={me} teams={data.teams || []} notify={note} />)} />
             <Route path="/reviews" element={guard(internal, "product reviews", <ReviewsPage me={me} notify={note} />)} />
             <Route path="/reminders" element={guard(internal, "reminders", <RemindersPage notify={note} onOpenTicket={(t) => { navigate("/tickets"); setSelected(t); }} />)} />
             <Route path="/notes" element={guard(internal, "my notes", <NotesPage notify={note} />)} />
@@ -279,6 +287,7 @@ export default function WorkspaceShell({ data, refresh, setData }) {
         </section>
       </main>
 
+      {internal && <XpToast />}
       {toast && (
         <div className={"toast " + (toast.type === "error" ? "bad" : "")} role="status">
           {toast.type === "error" ? <AlertCircle size={18} /> : <CheckCircle2 size={18} />}

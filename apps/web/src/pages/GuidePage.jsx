@@ -1,5 +1,5 @@
 import { useMemo, useState } from "react";
-import { Search, Rocket, Ticket, ListTodo, Users, MessagesSquare, FolderKanban, Bell, Megaphone, Settings, ShieldCheck, Link2, HelpCircle, Lightbulb, LogIn, LayoutDashboard, Files, Smartphone } from "lucide-react";
+import { Search, Rocket, Ticket, ListTodo, Users, MessagesSquare, FolderKanban, Bell, Megaphone, Settings, ShieldCheck, Link2, HelpCircle, Lightbulb, LogIn, LayoutDashboard, Files, Smartphone, Trophy } from "lucide-react";
 import { can } from "../lib/rbac";
 import "../styles/guide.css";
 
@@ -33,6 +33,20 @@ const SECTIONS = (me) => [
     </>) },
   { id: "overview", title: "Overview dashboard", icon: LayoutDashboard, keys: "home dashboard summary recent activity",
     body: (<><p>The home page summarises what needs attention: open and overdue work, client delivery, and recent activity (the latest few items, with &quot;Show more&quot;). Click any card or row to jump straight into the ticket or task.</p></>) },
+  { id: "arena", title: "Arena: XP, streaks and badges", icon: Trophy, keys: "xp level streak badge quest leaderboard kudos arena points game",
+    body: (<>
+      <p>The <b>Arena</b> turns everyday work into progress. It is for employees only; clients never see it.</p>
+      <ul>
+        <li><b>XP</b> is paid for reviewed work: an approved task (more for High and Urgent), a closed ticket, finishing on or before the due date, plus small amounts for comments, daily updates and opening the app each day.</li>
+        <li><b>Levels</b> rise as XP grows. Your level and streak show at the bottom of the sidebar and on the Overview.</li>
+        <li><b>Streak</b>: be active on consecutive days. One missed day is forgiven by a streak freeze, and you earn a freeze for every full week.</li>
+        <li><b>Quests</b>: small daily and weekly targets that pay bonus XP when you finish them.</li>
+        <li><b>Badges</b> unlock at milestones (tasks approved, tickets closed, streaks, kudos).</li>
+        <li><b>Leaderboard</b> by week, month or all time, with a Most improved list so newcomers shine too. You can hide yourself from it in My progress.</li>
+        <li><b>Kudos</b>: recognise a teammate from Team &amp; wins. They get +10 XP and you get +2 (3 a day).</li>
+      </ul>
+      <Tip>XP is paid once per task or ticket, so reopening and re-approving never pays twice. Quality counts: only approved work earns the big points.</Tip>
+    </>) },
   { id: "tickets", title: "Tickets: create and find", icon: Ticket, keys: "ticket create new number filter my tickets priority team assignee due date attachment",
     body: (<>
       <Steps items={[

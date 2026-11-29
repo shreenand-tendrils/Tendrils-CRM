@@ -4,6 +4,7 @@ import { logActivity } from './activity.js';
 import { notifyPeople, findClientUsers, findTeamManagers, findTriagers } from './notify.service.js';
 import { recordTicketEvents } from './ticketHistory.service.js';
 import { collectTicketTasks, syncTaskFromTicket } from './ticketTask.service.js';
+import * as game from './gamification.service.js';
 
 /**
  * One module for every review / completion rule on tickets and tasks.
@@ -164,6 +165,10 @@ export async function reviewTaskAsClient({ ticket, taskId, decision, note, actor
     summary: decision === 'APPROVE' ? `${ticket.key}: client approved “${task.title}”${result.allApproved ? ' (last open task)' : ''}` : `${ticket.key}: client asked for changes on “${task.title}”`,
     metadata: { visibility: ticket.visibility, requesterId: ticket.requesterId },
   });
+  if (decision === 'APPROVE') {
+    game.onTaskStatus({ task: result.task, oldStatus: 'REVIEW', assigneeIds: [...task.assignees.map((a) => a.userId), task.assigneeId] });
+    if (result.closed) game.onTicketClosed(ticket.id);
+  }
   let team = [...new Set([...task.assignees.map((a) => a.userId), task.assigneeId, ticket.assigneeId].filter(Boolean))];
   if (!team.length) { // nobody assigned: the work's team(s) and admins still get the approval / send-back mail
     const teamIds = [task.teamId, ticket.teamId].filter(Boolean);

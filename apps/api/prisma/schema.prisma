@@ -40,6 +40,9 @@ model User {
   productReviewerSlots ProductReviewer[]
   productReviewComments ProductReviewComment[]
   productReviewItems ProductReviewItem[]
+  xpEvents XpEvent[]
+  game UserGame?
+  badges UserBadge[]
   createdAt DateTime @default(now())
   updatedAt DateTime @updatedAt
 }
@@ -832,4 +835,40 @@ model ProductReviewCommentReaction {
   comment ProductReviewComment @relation(fields:[commentId], references:[id], onDelete:Cascade)
   @@id([commentId, userId, emoji])
   @@index([commentId])
+}
+
+// ---- Gamification (additive; nothing else reads these tables) ----
+// One row per XP award. `dedupeKey` makes an award idempotent (e.g. the same task approved twice never pays twice).
+model XpEvent {
+  id String @id @default(cuid())
+  userId String
+  action String
+  points Int
+  label String
+  refType String?
+  refId String?
+  dedupeKey String? @unique
+  createdAt DateTime @default(now())
+  user User @relation(fields:[userId],references:[id],onDelete:Cascade)
+  @@index([userId,createdAt])
+  @@index([action,createdAt])
+}
+// Running totals per person: XP, daily activity streak, leaderboard opt-out.
+model UserGame {
+  userId String @id
+  totalXp Int @default(0)
+  currentStreak Int @default(0)
+  longestStreak Int @default(0)
+  lastActiveDay String?
+  freezes Int @default(1)
+  hideFromBoard Boolean @default(false)
+  user User @relation(fields:[userId],references:[id],onDelete:Cascade)
+  updatedAt DateTime @updatedAt
+}
+model UserBadge {
+  userId String
+  badgeKey String
+  earnedAt DateTime @default(now())
+  user User @relation(fields:[userId],references:[id],onDelete:Cascade)
+  @@id([userId,badgeKey])
 }

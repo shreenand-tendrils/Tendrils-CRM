@@ -5,6 +5,7 @@ import { logActivity, notifyUser, findAdmins, getInternalOrgId } from '../servic
 import { sendDailyUpdateEmail } from '../services/email.service.js';
 import { AppError } from '../errors/AppError.js';
 import { parseBody } from '../validators/validate.js';
+import * as game from '../services/gamification.service.js';
 import { dailyUpdateUpsert } from '../validators/schemas.js';
 
 const router = Router();
@@ -30,6 +31,7 @@ router.post('/updates', async (req, res) => {
   const fields = { yesterday: input.yesterday, today: input.today, blockers: input.blockers ?? null, projectId: input.projectId ?? null };
   const row = await prisma.dailyUpdate.upsert({ where, update: fields, create: { userId: req.currentUser.id, date, ...fields } });
 
+  game.onDailyUpdate(req.currentUser.id, ymd(date));
   const who = req.currentUser.name || req.currentUser.email;
   await logActivity({
     actorId: req.currentUser.id, organizationId: getInternalOrgId(req), entityType: 'update', entityId: row.id,
