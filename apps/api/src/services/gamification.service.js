@@ -226,10 +226,10 @@ export async function getMe(userId) {
   };
 }
 
-/** XP per day for the last 12 weeks (feeds the heatmap and the weekly bars). */
-async function activityDays(userId, days = 84) {
+/** XP per day for the last 26 weeks (feeds the heatmap and the weekly bars). */
+async function activityDays(userId, days = 182) {
   const from = startOfDay(new Date(Date.now() - (days - 1) * 86400000));
-  const rows = await prisma.xpEvent.findMany({ where: { userId, createdAt: { gte: from } }, select: { createdAt: true, points: true }, take: 5000 });
+  const rows = await prisma.xpEvent.findMany({ where: { userId, createdAt: { gte: from } }, select: { createdAt: true, points: true }, take: 20000 });
   const by = new Map();
   for (const r of rows) { const k = dayKey(r.createdAt); by.set(k, (by.get(k) || 0) + r.points); }
   return Array.from({ length: days }, (_, i) => { const day = dayKey(new Date(from.getTime() + i * 86400000 + 43200000)); return { day, xp: by.get(day) || 0 }; });

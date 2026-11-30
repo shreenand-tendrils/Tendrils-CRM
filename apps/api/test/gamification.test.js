@@ -3,19 +3,22 @@ import assert from 'node:assert/strict';
 import { eventsFromTask, eventsFromTicket, streaksFromDays } from '../src/services/gamificationBackfill.js';
 import { localParts, levelFromXp, levelInfo, levelStart, nextStreak, timelinessBonus, newlyEarned, startOfWeek, startOfDay, dayKey, POINTS, priorityPoints, BADGES, QUESTS } from '../src/services/gamificationRules.js';
 
-test('levels follow 50·n·(n−1) XP and never go below 1', () => {
+test('levels follow 60·(n−1)² + 190·(n−1) XP, never below 1, and are not trivial to reach', () => {
   assert.equal(levelFromXp(-5), 1);
   assert.equal(levelFromXp(0), 1);
-  assert.equal(levelFromXp(99), 1);
-  assert.equal(levelFromXp(100), 2);
-  assert.equal(levelFromXp(299), 2);
-  assert.equal(levelFromXp(300), 3);
-  assert.equal(levelFromXp(1000), 5);
-  for (let n = 1; n < 30; n++) assert.equal(levelFromXp(levelStart(n)), n);
-  const i = levelInfo(450);
-  assert.equal(i.level, 3);
-  assert.equal(i.into, 150);
+  assert.equal(levelFromXp(249), 1);
+  assert.equal(levelFromXp(250), 2);
+  assert.equal(levelFromXp(619), 2);
+  assert.equal(levelFromXp(620), 3);
+  assert.equal(levelFromXp(1720), 5);
+  for (let n = 1; n < 40; n++) { assert.equal(levelFromXp(levelStart(n)), n); assert.equal(levelFromXp(levelStart(n + 1) - 1), n); }
+  const i = levelInfo(435);
+  assert.equal(i.level, 2);
+  assert.equal(i.into, 185);
+  assert.equal(i.span, 370);
   assert.equal(i.pct, 50);
+  assert.equal(levelInfo(100).level, 1); // 100 XP used to be level 2
+  assert.equal(levelInfo(100).title, 'Rookie');
 });
 
 test('priority decides task points, unknown priority falls back to MEDIUM', () => {

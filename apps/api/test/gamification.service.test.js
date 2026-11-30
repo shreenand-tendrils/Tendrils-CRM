@@ -78,7 +78,7 @@ test('check-in is paid once a day but always returns state', async () => {
 test('daily cap stops comment farming', async () => {
   for (let i = 0; i < 15; i++) { g.onComment('u3', 'ticket', 'tk', `c${i}`); await new Promise((r) => setTimeout(r, 60)); }
   await new Promise((r) => setTimeout(r, 300));
-  assert.equal(events.filter((e) => e.userId === 'u3' && e.action === 'COMMENT').length, 10);
+  assert.equal(events.filter((e) => e.userId === 'u3' && e.action === 'COMMENT').length, 5);
 });
 
 test('kudos: not to yourself, once per person per day, both sides earn XP', async () => {
@@ -97,9 +97,9 @@ test('game can be switched off', async () => {
   delete process.env.GAMIFICATION_ENABLED;
 });
 
-test('getMe returns 84 days of activity with today\'s XP, and the team league ranks by average XP', async () => {
+test('getMe returns 182 days of activity with today\'s XP, and the team league ranks by average XP', async () => {
   const me = await g.getMe('u1');
-  assert.equal(me.activity.length, 84);
+  assert.equal(me.activity.length, 182);
   assert.ok(me.todayXp > 0);
   assert.equal(me.weekXp >= me.todayXp, true);
   const league = await g.teamLeague({ period: 'week', meId: 'u1' });

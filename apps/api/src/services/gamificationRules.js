@@ -13,7 +13,7 @@ export const POINTS = {
   TICKET_CREATED: 3, TASK_CREATED: 2, COMMENT: 1, DAILY_UPDATE: 10, CHECKIN: 2,
   KUDOS_RECEIVED: 10, KUDOS_GIVEN: 2, BADGE: 20,
 };
-export const DAILY_CAPS = { TICKET_CREATED: 5, TASK_CREATED: 5, COMMENT: 10, KUDOS_GIVEN: 3 }; // events per day, stops spam-farming
+export const DAILY_CAPS = { TICKET_CREATED: 5, TASK_CREATED: 5, COMMENT: 5, KUDOS_GIVEN: 3 }; // events per day, stops spam-farming
 
 export const priorityPoints = (table, priority) => (typeof table === 'number' ? table : table[priority] ?? table.MEDIUM);
 
@@ -27,9 +27,10 @@ export function timelinessBonus({ dueDate, completedAt }) {
   return { onTime: true, early, bonus: POINTS.ON_TIME + (early ? POINTS.EARLY : 0) };
 }
 
-// ---- Levels: level n starts at 50·n·(n−1) XP (L2 = 100, L3 = 300, L4 = 600, L5 = 1000 …) ----
-export const levelStart = (n) => 50 * n * (n - 1);
-export const levelFromXp = (xp) => Math.max(1, Math.floor(0.5 + Math.sqrt(0.25 + Math.max(0, xp) / 50)));
+// ---- Levels: level n starts at 60·(n−1)² + 190·(n−1) XP -> L2 250, L3 620, L4 1110, L5 1720, L8 4270, L10 6570, L12 9350, L18 20570.
+// Roughly: L2 in a week of steady work, L5 in ~2 months, L10 in about a year. ----
+export const levelStart = (n) => 60 * (n - 1) ** 2 + 190 * (n - 1);
+export const levelFromXp = (xp) => Math.max(1, Math.floor((-190 + Math.sqrt(36100 + 240 * Math.max(0, xp))) / 120) + 1);
 export function levelInfo(xp) {
   const level = levelFromXp(xp), from = levelStart(level), to = levelStart(level + 1);
   return { level, title: levelTitle(level), xp, into: xp - from, span: to - from, next: to, pct: Math.min(100, Math.round(((xp - from) / (to - from)) * 100)) };
@@ -70,12 +71,14 @@ export const STREAK_BONUS = { 3: 15, 7: 40, 14: 80, 30: 250, 60: 500, 100: 1000 
 
 // ---- Quests (progress is counted from XpEvent rows, so there is no extra state) ----
 export const QUESTS = [
-  { id: 'd-checkin', period: 'day', title: 'Show up', desc: 'Open Tendrils today', metric: 'CHECKIN', goal: 1, xp: 5, icon: 'sun' },
+  { id: 'd-checkin', period: 'day', title: 'Show up', desc: 'Open Tendrils today', metric: 'CHECKIN', goal: 1, xp: 3, icon: 'sun' },
   { id: 'd-tasks', period: 'day', title: 'Finish line', desc: 'Get 2 tasks approved today', metric: 'TASK_DONE', goal: 2, xp: 20, icon: 'check' },
-  { id: 'd-talk', period: 'day', title: 'Keep it moving', desc: 'Leave 3 comments', metric: 'COMMENT', goal: 3, xp: 10, icon: 'chat' },
+  { id: 'd-talk', period: 'day', title: 'Keep it moving', desc: 'Leave 3 comments', metric: 'COMMENT', goal: 3, xp: 5, icon: 'chat' },
   { id: 'w-tasks', period: 'week', title: 'Delivery week', desc: 'Get 8 tasks approved this week', metric: 'TASK_DONE', goal: 8, xp: 60, icon: 'target' },
   { id: 'w-days', period: 'week', title: 'Regular', desc: 'Be active on 5 different days', metric: 'ACTIVE_DAYS', goal: 5, xp: 50, icon: 'cal' },
   { id: 'w-tickets', period: 'week', title: 'Ticket closer', desc: 'Close 2 tickets this week', metric: 'TICKET_CLOSED', goal: 2, xp: 50, icon: 'ticket' },
+  { id: 'w-elite', period: 'week', title: 'Power week', desc: 'Get 15 tasks approved this week', metric: 'TASK_DONE', goal: 15, xp: 120, icon: 'rocket' },
+  { id: 'w-perfect', period: 'week', title: 'Perfect week', desc: 'Be active all 7 days', metric: 'ACTIVE_DAYS', goal: 7, xp: 100, icon: 'flame' },
   { id: 'w-kudos', period: 'week', title: 'Cheerleader', desc: 'Give kudos to 2 teammates', metric: 'KUDOS_GIVEN', goal: 2, xp: 25, icon: 'heart' },
 ];
 
@@ -94,8 +97,17 @@ export const BADGES = [
   { key: 'updates-10', name: 'Clear communicator', desc: 'Post 10 daily updates', icon: 'note', stat: 'DAILY_UPDATE', goal: 10 },
   { key: 'kudos-5', name: 'Cheerleader', desc: 'Give kudos 5 times', icon: 'heart', stat: 'KUDOS_GIVEN', goal: 5 },
   { key: 'loved-5', name: 'Fan favourite', desc: 'Receive kudos 5 times', icon: 'star', stat: 'KUDOS_RECEIVED', goal: 5 },
+  { key: 'tasks-250', name: 'Delivery machine', desc: '250 tasks approved', icon: 'zap', stat: 'TASK_DONE', goal: 250 },
+  { key: 'tasks-500', name: 'Legendary closer', desc: '500 tasks approved', icon: 'trophy', stat: 'TASK_DONE', goal: 500 },
+  { key: 'tickets-100', name: 'Ticket legend', desc: '100 tickets closed', icon: 'trophy', stat: 'TICKET_CLOSED', goal: 100 },
+  { key: 'deadline-50', name: 'Never late', desc: 'Finish 50 tasks on time', icon: 'clock', stat: 'ON_TIME', goal: 50 },
+  { key: 'streak-60', name: 'Unbreakable', desc: '60-day streak', icon: 'flame', stat: 'streak', goal: 60 },
+  { key: 'streak-100', name: 'Centurion', desc: '100-day streak', icon: 'crown', stat: 'streak', goal: 100 },
+  { key: 'updates-50', name: 'Daily voice', desc: 'Post 50 daily updates', icon: 'note', stat: 'DAILY_UPDATE', goal: 50 },
   { key: 'level-5', name: 'Rising star', desc: 'Reach level 5', icon: 'star', stat: 'level', goal: 5 },
   { key: 'level-10', name: 'Veteran', desc: 'Reach level 10', icon: 'crown', stat: 'level', goal: 10 },
+  { key: 'level-15', name: 'Elite', desc: 'Reach level 15', icon: 'star', stat: 'level', goal: 15 },
+  { key: 'level-20', name: 'Hall of fame', desc: 'Reach level 20', icon: 'trophy', stat: 'level', goal: 20 },
 ];
 
 /** Badges whose goal is met by `stats` and that are not owned yet. */

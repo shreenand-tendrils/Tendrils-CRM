@@ -13,7 +13,7 @@ const ago = (d) => { const m = Math.max(1, Math.round((Date.now() - new Date(d))
 const wd = (day, long) => new Date(`${day}T12:00:00Z`).toLocaleDateString("en-US", { weekday: long ? "long" : "short", timeZone: "UTC" });
 const TITLES = [[1, "Rookie"], [3, "Contributor"], [5, "Pro"], [8, "Expert"], [12, "Master"], [18, "Legend"]];
 const titleOf = (n) => [...TITLES].reverse().find(([from]) => n >= from)[1];
-const startOf = (n) => 50 * n * (n - 1);
+const startOf = (n) => 60 * (n - 1) ** 2 + 190 * (n - 1);
 const WIN_ICON = { TASK_DONE: "✅", TICKET_CLOSED: "🎫", BADGE: "🏅", STREAK: "🔥", KUDOS_RECEIVED: "💜" };
 
 function Ring({ pct, level }) {
@@ -54,15 +54,38 @@ function Quests({ list, period }) {
   );
 }
 
+const MONTHS = ["Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec"];
 function Heat({ activity }) {
-  const cells = useMemo(() => {
+  const h = useMemo(() => {
     const max = Math.max(1, ...activity.map((d) => d.xp));
     const pad = (new Date(`${activity[0].day}T12:00:00Z`).getUTCDay() + 6) % 7;
-    return [...Array(pad).fill(null), ...activity.map((d) => ({ ...d, l: d.xp ? Math.min(4, Math.ceil((d.xp / max) * 4)) : 0 }))];
+    const cells = [...Array(pad).fill(null), ...activity.map((d) => ({ ...d, l: d.xp ? Math.min(4, Math.ceil((d.xp / max) * 4)) : 0 }))];
+    while (cells.length % 7) cells.push(null);
+    const weeks = cells.length / 7;
+    const months = [];
+    let prev = -1;
+    for (let w = 0; w < weeks; w++) {
+      const first = cells.slice(w * 7, w * 7 + 7).find(Boolean);
+      const m = first ? Number(first.day.slice(5, 7)) - 1 : prev;
+      if (m !== prev && first) { months.push({ w, label: MONTHS[m] }); prev = m; }
+    }
+    const active = activity.filter((d) => d.xp > 0), best = active.reduce((a, d) => (d.xp > (a?.xp || 0) ? d : a), null);
+    return { cells, weeks, months, activeDays: active.length, total: activity.reduce((a, d) => a + d.xp, 0), best, today: activity[activity.length - 1].day };
   }, [activity]);
   return (
     <>
-      <div className="ar-heat-wrap"><div className="ar-heat">{cells.map((c, i) => c ? <i key={c.day} className={c.l ? `l${c.l}` : ""} title={`${c.day}: ${c.xp} XP`} /> : <i key={`p${i}`} className="pad" />)}</div></div>
+      <div className="ar-heat-stats">
+        <div><b>{h.activeDays}</b><small>active days</small></div>
+        <div><b>{h.total}</b><small>XP earned</small></div>
+        <div><b>{h.best ? h.best.xp : 0}</b><small>best day{h.best ? ` · ${h.best.day}` : ""}</small></div>
+      </div>
+      <div className="ar-heat-wrap">
+        <div className="ar-heat" style={{ gridTemplateColumns: `34px repeat(${h.weeks}, minmax(0, 1fr))` }}>
+          {h.months.map((m) => <span key={m.w} className="mo" style={{ gridColumn: m.w + 2, gridRow: 1 }}>{m.label}</span>)}
+          {["Mon", "", "Wed", "", "Fri", "", "Sun"].map((l, r) => <span key={r} className="wd" style={{ gridColumn: 1, gridRow: r + 2 }}>{l}</span>)}
+          {h.cells.map((c, i) => c && <i key={c.day} className={(c.l ? `l${c.l}` : "") + (c.day === h.today ? " now" : "")} style={{ gridColumn: Math.floor(i / 7) + 2, gridRow: (i % 7) + 2 }} title={`${wd(c.day, true)} ${c.day}: ${c.xp} XP`} />)}
+        </div>
+      </div>
       <div className="ar-legend">Less <i /><i className="l1" /><i className="l2" /><i className="l3" /><i className="l4" /> More</div>
     </>
   );
@@ -114,6 +137,7 @@ function Overview({ g, setTab, onToggleHidden }) {
   const road = Array.from({ length: 6 }, (_, i) => Math.max(1, g.level - 1) + i).filter((n, i, a) => a.indexOf(n) === i);
   const todayKey = g.activity[g.activity.length - 1]?.day;
   return (
+    <div className="ar-stack">
     <div className="ar-cols">
       <div className="ar-stack">
         <section className="ar-card">
@@ -131,10 +155,6 @@ function Overview({ g, setTab, onToggleHidden }) {
         <section className="ar-card">
           <header><div><h3><BarChart3 size={17} /> This week</h3><small className="ar-sub">XP per day</small></div><b>{g.weekXp} XP</b></header>
           <WeekBars activity={g.activity} today={todayKey} />
-        </section>
-        <section className="ar-card">
-          <header><div><h3><LayoutGrid size={17} /> Last 12 weeks</h3><small className="ar-sub">Darker days mean more XP</small></div></header>
-          <Heat activity={g.activity} />
         </section>
       </div>
       <div className="ar-stack">
@@ -157,6 +177,11 @@ function Overview({ g, setTab, onToggleHidden }) {
         </section>
         <label className="ar-switch"><input type="checkbox" checked={g.hideFromBoard} onChange={(e) => onToggleHidden(e.target.checked)} /><span><EyeOff size={14} /> Hide me from leaderboards and the wins feed</span></label>
       </div>
+    </div>
+    <section className="ar-card">
+      <header><div><h3><LayoutGrid size={17} /> Last 26 weeks</h3><small className="ar-sub">Every square is a day. Darker means more XP.</small></div></header>
+      <Heat activity={g.activity} />
+    </section>
     </div>
   );
 }
@@ -333,7 +358,7 @@ export default function ArenaPage({ me, teams = [], notify }) {
   return (
     <div className="ar">
       {g ? <Hero g={g} me={me} /> : <section className="ar-card"><p className="ar-empty">Loading your progress…</p></section>}
-      <nav className="ar-nav" aria-label="Arena sections">{tabs.map(([k, l, I]) => <button key={k} type="button" className={tab === k ? "on" : ""} onClick={() => setTab(k)}><I size={16} /> {l}</button>)}</nav>
+      <div className="ar-nav" role="tablist" aria-label="Arena sections">{tabs.map(([k, l, I]) => <button key={k} type="button" role="tab" aria-selected={tab === k} className={tab === k ? "on" : ""} onClick={() => setTab(k)}><I size={16} /> {l}</button>)}</div>
       {tab === "home" && g && <Overview g={g} setTab={setTab} onToggleHidden={toggleHidden} />}
       {tab === "quests" && g && <QuestsBadges g={g} />}
       {tab === "board" && <Board teams={teams} />}
