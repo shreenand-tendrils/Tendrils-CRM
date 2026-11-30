@@ -6,7 +6,7 @@ import { notifyUser } from './activity.js';
 import { AppError } from '../errors/AppError.js';
 import {
   POINTS, DAILY_CAPS, STREAK_BONUS, QUESTS, BADGES, ACTION_LABELS, priorityPoints, timelinessBonus,
-  levelFromXp, levelInfo, dayKey, startOfDay, startOfWeek, startOfMonth, nextStreak, newlyEarned,
+  levelFromXp, levelInfo, dayKey, startOfDay, startOfWeek, startOfMonth, nextStreak, newlyEarned, localParts,
 } from './gamificationRules.js';
 
 export const enabled = () => process.env.GAMIFICATION_ENABLED !== 'false';
@@ -213,6 +213,8 @@ export async function getMe(userId) {
   const when = Object.fromEntries(owned.map((b) => [b.badgeKey, b.earnedAt]));
   const [week, all] = await Promise.all([leaderboard({ period: 'week', meId: userId }), leaderboard({ period: 'all', meId: userId })]);
   const today = dayKey(), yday = dayKey(new Date(Date.now() - 86400000));
+  const activity = await activityDays(userId);
+  const weekFrom = dayKey(startOfWeek());
   return {
     enabled: true, userId, ...levelInfo(g.totalXp),
     streak: { current: g.lastActiveDay === today || g.lastActiveDay === yday ? g.currentStreak : 0, longest: g.longestStreak, freezes: g.freezes, activeToday: g.lastActiveDay === today },
@@ -220,7 +222,30 @@ export async function getMe(userId) {
     badges: BADGES.map((b) => ({ key: b.key, name: b.name, desc: b.desc, icon: b.icon, goal: b.goal, value: Math.min(stats[b.stat] || 0, b.goal), earnedAt: when[b.key] || null })),
     quests: quests.map(({ id, period, title, desc, goal, xp, icon, value, done }) => ({ id, period, title, desc, goal, xp, icon, value, done })),
     recent, ranks: { week: week.me?.rank ?? null, all: all.me?.rank ?? null, of: all.totalParticipants },
+    activity, todayXp: activity.find((d) => d.day === today)?.xp || 0, weekXp: activity.filter((d) => d.day >= weekFrom).reduce((a, d) => a + d.xp, 0),
   };
+}
+
+/** XP per day for the last 12 weeks (feeds the heatmap and the weekly bars). */
+async function activityDays(userId, days = 84) {
+  const from = startOfDay(new Date(Date.now() - (days - 1) * 86400000));
+  const rows = await prisma.xpEvent.findMany({ where: { userId, createdAt: { gte: from } }, select: { createdAt: true, points: true }, take: 5000 });
+  const by = new Map();
+  for (const r of rows) { const k = dayKey(r.createdAt); by.set(k, (by.get(k) || 0) + r.points); }
+  return Array.from({ length: days }, (_, i) => { const day = dayKey(new Date(from.getTime() + i * 86400000 + 43200000)); return { day, xp: by.get(day) || 0 }; });
+}
+
+/** Team league: teams ranked by average XP per member, so a small team can beat a big one. */
+export async function teamLeague({ period = 'week', meId = null }) {
+  const since = period === 'week' ? startOfWeek() : period === 'month' ? startOfMonth() : null;
+  const [dir, cur, teams] = await Promise.all([staffDirectory(), sums(since, null), prisma.team.findMany({ where: { isActive: true, organization: { type: 'INTERNAL' } }, select: { id: true, name: true } })]);
+  const people = [...dir.values()];
+  const rows = teams.map((t) => {
+    const m = people.filter((u) => u.teamIds.includes(t.id)), xp = m.reduce((a, u) => a + (cur.get(u.id) || 0), 0);
+    return { teamId: t.id, name: t.name, xp, members: m.length, active: m.filter((u) => (cur.get(u.id) || 0) > 0).length, avg: m.length ? Math.round(xp / m.length) : 0, mine: m.some((u) => u.id === meId) };
+  }).filter((r) => r.members > 0).sort((a, b) => b.avg - a.avg || b.xp - a.xp);
+  rows.forEach((r, i) => { r.rank = i + 1; });
+  return { period, teams: rows };
 }
 
 async function staffDirectory() {
@@ -280,4 +305,42 @@ export async function adoption() {
 /** Teammates a person can send kudos to. */
 export async function colleagues(meId) {
   return [...(await staffDirectory()).values()].filter((u) => u.id !== meId).map((u) => ({ id: u.id, name: nameOf(u) })).sort((a, b) => a.name.localeCompare(b.name));
+}
+
+// ---- Scheduled nudges (called by services/scheduler.js; both are safe to call often) ----
+/** Monday morning: tell everyone who topped last week and how they did. Sent once per week. */
+export async function weeklyRecap(now = new Date()) {
+  if (!ready()) return 0;
+  const { weekday, hour } = localParts(now);
+  if (weekday !== 'Mon' || hour < 9) return 0;
+  const thisWeek = startOfWeek(now), href = `/arena?week=${dayKey(thisWeek)}`;
+  if (await prisma.notification.findFirst({ where: { href }, select: { id: true } })) return 0;
+  const last = new Date(thisWeek.getTime() - 7 * 86400000);
+  const [dir, xp] = await Promise.all([staffDirectory(), sums(last, thisWeek)]);
+  const ranked = [...dir.values()].filter((u) => xp.get(u.id) > 0).sort((a, b) => xp.get(b.id) - xp.get(a.id));
+  if (!ranked.length) return 0;
+  const top = ranked.filter((u) => !u.game?.hideFromBoard).slice(0, 3).map((u, i) => `${['🥇', '🥈', '🥉'][i]} ${nameOf(u)} (${xp.get(u.id)} XP)`).join('  ');
+  let sent = 0;
+  for (const u of dir.values()) {
+    const mine = xp.get(u.id) || 0, rank = ranked.findIndex((r) => r.id === u.id) + 1;
+    await notifyUser({ userId: u.id, type: 'SYSTEM', title: 'Arena recap: last week’s top 3', href, body: `${top}\n${mine ? `You earned ${mine} XP and finished #${rank} of ${ranked.length}.` : 'You did not earn XP last week. A new week is a fresh start!'}` });
+    sent += 1;
+  }
+  return sent;
+}
+
+/** Evening nudge for people whose streak (3+ days) will break tonight. At most one per person per day. */
+export async function streakReminders(now = new Date()) {
+  if (!ready() || localParts(now).hour < 18) return 0;
+  const today = dayKey(now), yday = dayKey(new Date(now.getTime() - 86400000));
+  const rows = await prisma.userGame.findMany({ where: { currentStreak: { gte: 3 }, lastActiveDay: yday }, select: { userId: true, currentStreak: true, freezes: true } });
+  let sent = 0;
+  for (const r of rows) {
+    if (!(await isStaff(r.userId))) continue;
+    const href = `/arena?streak=${today}`;
+    if (await prisma.notification.findFirst({ where: { userId: r.userId, href }, select: { id: true } })) continue;
+    await notifyUser({ userId: r.userId, type: 'SYSTEM', title: `Your ${r.currentStreak}-day streak ends tonight`, href, body: r.freezes > 0 ? 'Open Tendrils to keep it going. (You also have a streak freeze as a safety net.)' : 'Open Tendrils and finish one thing to keep it alive.' });
+    sent += 1;
+  }
+  return sent;
 }

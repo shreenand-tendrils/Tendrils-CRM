@@ -107,3 +107,10 @@ export const ACTION_LABELS = {
   COMMENT: 'Comment', DAILY_UPDATE: 'Daily update', CHECKIN: 'Daily check-in', STREAK: 'Streak bonus', QUEST: 'Quest complete', BADGE: 'Badge unlocked',
   KUDOS_RECEIVED: 'Kudos received', KUDOS_GIVEN: 'Kudos given', BONUS: 'Bonus from admin',
 };
+
+/** Weekday ("Mon") and hour (0-23) in the game timezone. */
+export function localParts(date = new Date(), tz = TZ) {
+  const p = new Intl.DateTimeFormat('en-US', { timeZone: tz, weekday: 'short', hour: '2-digit', hour12: false }).formatToParts(date);
+  const get = (t) => p.find((x) => x.type === t).value;
+  return { weekday: get('weekday'), hour: Number(get('hour')) % 24 };
+}

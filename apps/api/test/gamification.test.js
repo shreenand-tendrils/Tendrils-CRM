@@ -1,6 +1,7 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { levelFromXp, levelInfo, levelStart, nextStreak, timelinessBonus, newlyEarned, startOfWeek, startOfDay, dayKey, POINTS, priorityPoints, BADGES, QUESTS } from '../src/services/gamificationRules.js';
+import { eventsFromTask, eventsFromTicket, streaksFromDays } from '../src/services/gamificationBackfill.js';
+import { localParts, levelFromXp, levelInfo, levelStart, nextStreak, timelinessBonus, newlyEarned, startOfWeek, startOfDay, dayKey, POINTS, priorityPoints, BADGES, QUESTS } from '../src/services/gamificationRules.js';
 
 test('levels follow 50·n·(n−1) XP and never go below 1', () => {
   assert.equal(levelFromXp(-5), 1);
@@ -65,4 +66,29 @@ test('day and week boundaries are in the configured timezone (IST): week starts 
   assert.equal(startOfDay(sun, 'Asia/Kolkata').toISOString(), '2026-11-28T18:30:00.000Z');
   assert.equal(startOfWeek(sun, 'Asia/Kolkata').toISOString(), '2026-11-22T18:30:00.000Z'); // Mon 23 Nov 00:00 IST
   assert.equal(startOfWeek(new Date('2026-11-23T01:00:00Z'), 'UTC').toISOString(), '2026-11-23T00:00:00.000Z');
+});
+
+test('backfill: same dedupe keys as the live hooks, mirror tasks skipped, clients ignored', () => {
+  const staff = new Set(['a', 'b']);
+  const task = { id: 't1', title: 'Fix', priority: 'URGENT', dueDate: '2026-11-30T00:00:00Z', completedAt: '2026-11-27T09:00:00Z', parentId: null, autoCreated: false, assigneeId: 'a', assignees: [{ userId: 'a' }, { userId: 'b' }, { userId: 'client' }] };
+  const ev = eventsFromTask(task, staff);
+  assert.deepEqual(ev.filter((e) => e.userId === 'a').map((e) => [e.action, e.points, e.dedupeKey]), [['TASK_DONE', 35, 'task-done:t1:a'], ['ON_TIME', 10, 'task-ontime:t1:a'], ['EARLY', 5, 'task-early:t1:a']]);
+  assert.equal(ev.some((e) => e.userId === 'client'), false);
+  assert.equal(eventsFromTask({ ...task, autoCreated: true }, staff).length, 0);
+  assert.equal(eventsFromTask({ ...task, completedAt: null }, staff).length, 0);
+  assert.equal(eventsFromTask({ ...task, parentId: 'p' }, staff)[0].action, 'SUBTASK_DONE');
+  const tk = eventsFromTicket({ id: 'k1', key: 'TKT-1', priority: 'LOW', dueDate: null, closedAt: '2026-11-20T00:00:00Z', assigneeId: 'a', collaborators: [{ userId: 'b' }, { userId: 'a' }] }, staff);
+  assert.deepEqual(tk.map((e) => [e.userId, e.action, e.points]), [['a', 'TICKET_CLOSED', 15], ['b', 'TICKET_COLLAB', 10]]);
+});
+
+test('backfill streaks: longest run and the run still alive today', () => {
+  const s = streaksFromDays(['2026-11-20T10:00:00Z', '2026-11-21T10:00:00Z', '2026-11-22T10:00:00Z', '2026-11-27T10:00:00Z', '2026-11-28T10:00:00Z'], '2026-11-29');
+  assert.deepEqual(s, { current: 2, longest: 3, last: '2026-11-28' });
+  assert.equal(streaksFromDays(['2026-11-01T10:00:00Z'], '2026-11-29').current, 0);
+  assert.deepEqual(streaksFromDays([], '2026-11-29'), { current: 0, longest: 0, last: null });
+});
+
+test('local weekday and hour follow the game timezone', () => {
+  assert.deepEqual(localParts(new Date('2026-11-30T05:00:00Z'), 'Asia/Kolkata'), { weekday: 'Mon', hour: 10 });
+  assert.deepEqual(localParts(new Date('2026-11-29T18:30:00Z'), 'Asia/Kolkata'), { weekday: 'Mon', hour: 0 });
 });

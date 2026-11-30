@@ -1,6 +1,7 @@
 import { prisma } from '../db.js';
 import { notifyUser } from './activity.js';
 import { pingReview } from './reviews.service.js';
+import { weeklyRecap, streakReminders } from './gamification.service.js';
 
 const DAY = 86400000;
 const DONE = ['REVIEW_TEST', 'CLOSED']; // resolved or closed: nothing left to be late on
@@ -64,5 +65,8 @@ export function startScheduler() {
   setTimeout(safe(alertDueTickets), 15 * 1000);
   const c = setInterval(safe(alertDueReviews), 30 * 60 * 1000);
   setTimeout(safe(alertDueReviews), 25 * 1000);
-  return () => { clearInterval(a); clearInterval(b); clearInterval(c); };
+  const d = setInterval(safe(weeklyRecap), 30 * 60 * 1000);
+  const e = setInterval(safe(streakReminders), 30 * 60 * 1000);
+  setTimeout(safe(weeklyRecap), 40 * 1000);
+  return () => { clearInterval(a); clearInterval(b); clearInterval(c); clearInterval(d); clearInterval(e); };
 }

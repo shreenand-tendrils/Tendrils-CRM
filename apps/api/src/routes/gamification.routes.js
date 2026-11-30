@@ -17,6 +17,10 @@ router.get('/gamification/leaderboard', async (req, res) => {
   const period = ['week', 'month', 'all'].includes(req.query.period) ? req.query.period : 'week';
   res.json(await game.leaderboard({ period, teamId: req.query.teamId ? String(req.query.teamId) : null, meId: req.currentUser.id }));
 });
+router.get('/gamification/teams', async (req, res) => {
+  const period = ['week', 'month', 'all'].includes(req.query.period) ? req.query.period : 'week';
+  res.json(await game.teamLeague({ period, meId: req.currentUser.id }));
+});
 router.get('/gamification/team-goals', async (req, res) => res.json(await game.teamGoals(req.currentUser.id)));
 router.get('/gamification/people', async (req, res) => res.json(await game.colleagues(req.currentUser.id)));
 router.get('/gamification/feed', async (_req, res) => res.json(await game.winsFeed()));

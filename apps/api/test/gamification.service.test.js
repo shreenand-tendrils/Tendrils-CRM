@@ -12,10 +12,11 @@ const match = (e, w = {}) => Object.entries(w).every(([k, v]) => {
 globalThis.__PRISMA_TEST_DOUBLE__ = {
   membership: {
     findFirst: async () => ({ id: 'm' }),
-    findMany: async () => ['u1', 'u2', 'u3', 'u4'].map((id) => ({ userId: id, user: { id, name: `User ${id}`, email: `${id}@x.io`, image: null, game: games.get(id) ? { totalXp: games.get(id).totalXp, currentStreak: games.get(id).currentStreak, hideFromBoard: false } : null }, teamMemberships: [] })),
+    findMany: async () => ['u1', 'u2', 'u3', 'u4'].map((id) => ({ userId: id, user: { id, name: `User ${id}`, email: `${id}@x.io`, image: null, game: games.get(id) ? { totalXp: games.get(id).totalXp, currentStreak: games.get(id).currentStreak, hideFromBoard: false } : null }, teamMemberships: id === 'u4' ? [] : [{ teamId: 't1' }] })),
   },
+  team: { findMany: async () => [{ id: 't1', name: 'Design' }] },
   user: { findUnique: async ({ where }) => ({ name: `User ${where.id}`, email: `${where.id}@x.io` }) },
-  notification: { create: async ({ data }) => { notes.push(data); return data; } },
+  notification: { create: async ({ data }) => { notes.push(data); return data; }, findFirst: async ({ where }) => notes.find((n) => Object.entries(where).every(([k, v]) => n[k] === v)) || null },
   xpEvent: {
     create: async ({ data }) => {
       if (data.dedupeKey && events.some((e) => e.dedupeKey === data.dedupeKey)) throw Object.assign(new Error('dup'), { code: 'P2002' });
@@ -30,6 +31,7 @@ globalThis.__PRISMA_TEST_DOUBLE__ = {
     },
   },
   userGame: {
+    findMany: async ({ where }) => [...games.entries()].filter(([, v]) => v.currentStreak >= where.currentStreak.gte && v.lastActiveDay === where.lastActiveDay).map(([userId, v]) => ({ userId, ...v })),
     findUnique: async ({ where }) => games.get(where.userId) || null,
     upsert: async ({ where, create, update }) => {
       const cur = games.get(where.userId);
@@ -93,4 +95,35 @@ test('game can be switched off', async () => {
   assert.equal(await g.award('u1', 'COMMENT', { points: 1 }), null);
   assert.equal(events.length, before);
   delete process.env.GAMIFICATION_ENABLED;
+});
+
+test('getMe returns 84 days of activity with today\'s XP, and the team league ranks by average XP', async () => {
+  const me = await g.getMe('u1');
+  assert.equal(me.activity.length, 84);
+  assert.ok(me.todayXp > 0);
+  assert.equal(me.weekXp >= me.todayXp, true);
+  const league = await g.teamLeague({ period: 'week', meId: 'u1' });
+  assert.equal(league.teams.length, 1);
+  assert.equal(league.teams[0].mine, true);
+  assert.equal(league.teams[0].members, 3);
+  assert.ok(league.teams[0].avg > 0);
+});
+
+test('Monday recap names last week\'s top 3 once, streak reminder goes out once in the evening', async () => {
+  events.push({ id: 'old1', userId: 'u1', action: 'TASK_DONE', points: 80, label: 'x', createdAt: new Date('2026-11-25T10:00:00Z') }, { id: 'old2', userId: 'u2', action: 'TASK_DONE', points: 30, label: 'x', createdAt: new Date('2026-11-26T10:00:00Z') });
+  assert.equal(await g.weeklyRecap(new Date('2026-11-28T10:00:00Z')), 0); // Saturday
+  const monday = new Date('2026-11-30T05:00:00Z'); // Monday 10:30 IST
+  const sent = await g.weeklyRecap(monday);
+  assert.equal(sent, 4);
+  const recap = notes.find((n) => /Arena recap/.test(n.title) && n.userId === 'u1');
+  assert.match(recap.body, /🥇 User u1 \(80 XP\)/);
+  assert.match(recap.body, /finished #1 of 2/);
+  assert.equal(await g.weeklyRecap(monday), 0); // already sent this week
+
+  games.set('u2', { ...games.get('u2'), currentStreak: 4, lastActiveDay: '2026-11-29', freezes: 1 });
+  const evening = new Date('2026-11-30T13:00:00Z'); // 18:30 IST
+  assert.equal(await g.streakReminders(new Date('2026-11-30T05:00:00Z')), 0); // too early
+  assert.equal(await g.streakReminders(evening), 1);
+  assert.equal(await g.streakReminders(evening), 0);
+  assert.ok(notes.some((n) => n.userId === 'u2' && /4-day streak ends tonight/.test(n.title)));
 });
